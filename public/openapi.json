@@ -213,6 +213,7 @@
           "query": {
             "type": "string",
             "minLength": 1,
+            "maxLength": 262144,
             "description": "jq query to execute"
           },
           "options": {
@@ -296,6 +297,7 @@
           "query": {
             "type": "string",
             "minLength": 1,
+            "maxLength": 262144,
             "description": "jq query to execute"
           },
           "options": {

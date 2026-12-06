@@ -44,7 +44,6 @@ async function setup(overrides: Partial<Options> = {}) {
         signals,
         healthUrl: `http://[::1]:${port}/api/health`,
         log: (line) => { output.push(line); },
-        timings: { startup: 1500, interval: 25, probe: 80, unhealthyLimit: 3, connectorDrain: 300, appDrain: 200, reap: 100, restart: 30, restartMax: 60, restartLimit: 3, stable: 1000 },
         spawnProcess(command, args, childOptions) {
             const role = command === process.execPath ? 'app' : 'connector';
             const child = spawn(process.execPath, [fixture], {
@@ -58,6 +57,7 @@ async function setup(overrides: Partial<Options> = {}) {
             return child;
         },
         ...overrides,
+        timings: { startup: 1500, interval: 25, probe: 80, unhealthyLimit: 3, connectorDrain: 300, appDrain: 200, reap: 100, restart: 30, restartMax: 60, restartLimit: 3, stable: 1000, ...overrides.timings },
     };
     const done = runFly(options);
     cleanups.push(async () => {
@@ -78,6 +78,23 @@ async function setup(overrides: Partial<Options> = {}) {
         await until(() => matching('connector', 'started').length === 1);
     };
     return { children, records, output, signals, done, matching, child, send, ready, port };
+}
+
+async function setupOverlap() {
+    return setup({
+        env: { TUNNEL_TOKEN: token, TUNNEL_FAILURE_POLICY: 'public-overlap' },
+        timings: { restartLimit: 5, cooldown: 700, stable: 10_000 },
+    });
+}
+
+async function exhaustConnectorBurst(run: Awaited<ReturnType<typeof setup>>, previousStarts = 0) {
+    for (let count = 1; count <= 5; count++) {
+        await until(() => run.matching('connector', 'started').length === previousStarts + count);
+        await run.send('connector', 'exit');
+    }
+    await until(() => run.matching('connector', 'exit').length === previousStarts + 5);
+    const probes = run.matching('app', 'health-probe').length;
+    await until(() => run.matching('app', 'health-probe').length >= probes + 2);
 }
 
 afterEach(async () => {
@@ -165,6 +182,54 @@ describe('Fly process supervisor', () => {
         expect(await run.done).toBe(1);
         expect(run.matching('connector', 'started')).toHaveLength(3);
         expect(run.matching('app', 'exit')).toHaveLength(1);
+    });
+
+    it('keeps public overlap serving and retries after each bounded connector burst and cooldown', async () => {
+        const run = await setupOverlap();
+        await run.ready();
+        for (const previousStarts of [0, 5]) {
+            await exhaustConnectorBurst(run, previousStarts);
+            const cooling = Date.now();
+            const probes = run.matching('app', 'health-probe').length;
+            await pause(300);
+            expect(run.matching('connector', 'started')).toHaveLength(previousStarts + 5);
+            expect(run.matching('app', 'health-probe').length).toBeGreaterThan(probes + 2);
+            expect(run.matching('app', 'sigterm')).toHaveLength(0);
+            expect(await (await fetch(`http://[::1]:${run.port}/`)).text()).toBe('app is serving');
+            await until(() => run.matching('connector', 'started').length === previousStarts + 6, 1000);
+            expect(Date.now() - cooling).toBeLessThan(1000);
+        }
+        expect(run.matching('app', 'started')).toHaveLength(1);
+        run.signals.emit('SIGTERM');
+        expect(await run.done).toBe(0);
+    });
+
+    it('stops an unhealthy app during public-overlap cooldown without waiting for another connector', async () => {
+        const run = await setupOverlap();
+        await run.ready();
+        await exhaustConnectorBurst(run);
+        const start = Date.now();
+        await run.send('app', 'hang-health');
+        expect(await Promise.race([run.done, pause(500).then(() => 'timeout')])).toBe(1);
+        expect(Date.now() - start).toBeLessThan(500);
+        expect(run.matching('connector', 'started')).toHaveLength(5);
+        expect(run.matching('app', 'sigterm')).toHaveLength(1);
+    });
+
+    it.each(['SIGTERM', 'SIGINT'])('interrupts public-overlap cooldown promptly on %s', async (signal) => {
+        const run = await setupOverlap();
+        await run.ready();
+        await exhaustConnectorBurst(run);
+        run.signals.emit(signal);
+        expect(await Promise.race([run.done, pause(300).then(() => 'timeout')])).toBe(0);
+        expect(run.matching('app', 'sigterm')).toHaveLength(1);
+        expect(run.matching('connector', 'started')).toHaveLength(5);
+    });
+
+    it('still rejects a missing token before startup during public overlap', async () => {
+        const run = await setup({ env: { TUNNEL_FAILURE_POLICY: 'public-overlap' } });
+        expect(await run.done).toBe(1);
+        expect(run.children).toHaveLength(0);
     });
 
     it('withdraws the connector when the app exits unexpectedly', async () => {

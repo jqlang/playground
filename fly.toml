@@ -15,6 +15,11 @@ build-target = "fly"
 strategy = "bluegreen"
 release_command = 'node node_modules/prisma/build/index.js migrate deploy'
 
+[env]
+# Keep public HTTP available through connector failures during overlap.
+# Remove this policy when the later private-ingress change removes http_service.
+TUNNEL_FAILURE_POLICY = "public-overlap"
+
 [http_service]
 internal_port = 3000
 force_https = true

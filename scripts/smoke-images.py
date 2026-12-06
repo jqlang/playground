@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import tomllib
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,9 +49,10 @@ def verify(image, fly=False):
     # The real Fly CMD gets an intentionally invalid fixture token and no network.
     # The default CMD keeps its original environment and an internal-only network.
     name = f'{PREFIX}-health'
-    environment = ['--env', 'TUNNEL_TOKEN'] if fly else []
+    policy = tomllib.loads((ROOT / 'fly.toml').read_text()).get('env', {}).get('TUNNEL_FAILURE_POLICY', '')
+    environment = ['--env', 'TUNNEL_TOKEN', '--env', 'TUNNEL_FAILURE_POLICY'] if fly else []
     run('docker', 'run', '-d', '--name', name, '--network', 'none' if fly else PREFIX,
-        *environment, image, env={**os.environ, 'TUNNEL_TOKEN': 'offline-invalid-fixture-token'})
+        *environment, image, env={**os.environ, 'TUNNEL_TOKEN': 'offline-invalid-fixture-token', 'TUNNEL_FAILURE_POLICY': policy})
     try:
         hosts = "['127.0.0.1', '[::1]']" if fly else "[process.env.HOSTNAME]"
         probe = f"const hosts = {hosts};" + """
@@ -67,6 +69,17 @@ def verify(image, fly=False):
         else:
             raise AssertionError(run('docker', 'logs', name).stdout + result.stdout)
         if fly:
+            # Exercise the deployed overlap policy past the real connector's
+            # five failed starts; public health and shutdown must survive it.
+            for _ in range(60):
+                logs = run('docker', 'logs', name).stdout
+                if 'keeping public app serving during cooldown' in logs:
+                    break
+                assert run('docker', 'inspect', '--format', '{{.State.Running}}', name).stdout.strip() == 'true', logs
+                time.sleep(1)
+            else:
+                raise AssertionError('Connector never entered overlap cooldown\n' + logs)
+            run('docker', 'exec', name, 'node', '--input-type=module', '-e', probe)
             run('docker', 'stop', '--time', '60', name)
             assert run('docker', 'inspect', '--format', '{{.State.ExitCode}}', name).stdout.strip() == '0'
     finally:

@@ -1,18 +1,32 @@
 import { loader } from '@monaco-editor/react';
 
-let monacoConfigured = false;
+let initPromise: Promise<void> | null = null;
 
-export const InitMonacoEditor = async () => {
-    if (!monacoConfigured) {
-        if (typeof window !== 'undefined') {
-            // Use self-hosted pre-built Monaco files (copied from node_modules/monaco-editor/min/vs)
-            // Workers need absolute URLs, so we construct from window.location.origin
-            loader.config({
-                paths: {
-                    vs: `${window.location.origin}/monaco-editor/min/vs`
-                }
-            });
-            monacoConfigured = true;
-        }
+export const InitMonacoEditor = (): Promise<void> => {
+    if (typeof window === 'undefined') {
+        return Promise.resolve();
     }
+
+    if (!initPromise) {
+        initPromise = (async () => {
+            globalThis.MonacoEnvironment = {
+                getWorker(_moduleId: string, label: string) {
+                    if (label === 'json') {
+                        return new Worker(new URL('monaco-editor/languages/features/json/json.worker', import.meta.url), { type: 'module' });
+                    }
+                    return new Worker(new URL('monaco-editor/editor/editor.worker', import.meta.url), { type: 'module' });
+                },
+            };
+
+            await import('monaco-editor/features/register.all');
+            await import('monaco-editor/languages/features/json/register');
+            const monaco = await import('monaco-editor/editor');
+            loader.config({ monaco });
+        })().catch((error) => {
+            initPromise = null;
+            throw error;
+        });
+    }
+
+    return initPromise;
 };

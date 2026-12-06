@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { formatJqCommand, hasInputSource } from './utils';
+import { formatJqCommand, hasInputSource, normalizeLineBreaks } from './utils';
 import type { HttpType } from '@/schemas';
 
 const http: HttpType = { method: 'GET', url: 'https://example.com' };
@@ -43,8 +43,35 @@ describe('formatJqCommand', () => {
         expect(formatJqCommand('.', ['', '-r', '  '])).toBe("jq -r '.'");
     });
 
+    it('normalizes CRLF, bare CR, and mixed line endings in the query', () => {
+        expect(formatJqCommand('.a\r\n| .b', ['-r'])).toBe("jq -r '.a\n| .b'");
+        expect(formatJqCommand('.a\r| .b', [])).toBe("jq '.a\n| .b'");
+        expect(formatJqCommand('1 +\r\n2 +\r3\n', ['-n'])).toBe("jq -n '1 +\n2 +\n3\n'");
+    });
+
     it('preserves spaces, pipes, and newlines inside the query', () => {
         expect(formatJqCommand('.foo | map(.bar)', [])).toBe("jq '.foo | map(.bar)'");
         expect(formatJqCommand('.a\n| .b', ['-r'])).toBe("jq -r '.a\n| .b'");
+    });
+});
+
+describe('normalizeLineBreaks', () => {
+    it('returns empty string for empty, null, or undefined input', () => {
+        expect(normalizeLineBreaks('')).toBe('');
+        expect(normalizeLineBreaks(null)).toBe('');
+        expect(normalizeLineBreaks(undefined)).toBe('');
+    });
+
+    it('replaces CRLF with a single LF', () => {
+        expect(normalizeLineBreaks('1 +\r\n2\r\n')).toBe('1 +\n2\n');
+    });
+
+    it('replaces bare CR and mixed line endings with LF', () => {
+        expect(normalizeLineBreaks('1 +\r2')).toBe('1 +\n2');
+        expect(normalizeLineBreaks('a\r\nb\rc\n')).toBe('a\nb\nc\n');
+    });
+
+    it('leaves LF-only strings unchanged', () => {
+        expect(normalizeLineBreaks('.a\n| .b')).toBe('.a\n| .b');
     });
 });

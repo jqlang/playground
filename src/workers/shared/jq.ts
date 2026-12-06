@@ -6,6 +6,12 @@ import { loadJq, type Jq } from 'jq-wasm';
 import wasmUrl from 'jq-wasm/jq.wasm';
 import { normalizeLineBreaks } from '../../lib/utils';
 
+export interface JqExecutionResult {
+    stdout: string;
+    stderr: string;
+    exitCode: number;
+}
+
 let jqPromise: Promise<Jq> | null = null;
 function getJq(): Promise<Jq> {
     if (!jqPromise) jqPromise = loadJq({ wasmURL: wasmUrl });
@@ -16,8 +22,8 @@ export async function executeJq(
     json: string,
     query: string,
     options?: string[] | null
-): Promise<string> {
+): Promise<JqExecutionResult> {
     const jq = await getJq();
-    const { stdout, stderr } = jq.raw(json, normalizeLineBreaks(query), options ?? undefined);
-    return stdout + (stderr ? (stdout.length ? "\n" + stderr : stderr) : "");
+    const { stdout, stderr, exitCode } = jq.raw(json, normalizeLineBreaks(query), options ?? undefined);
+    return { stdout, stderr, exitCode };
 }

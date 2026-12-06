@@ -69,3 +69,11 @@ export function captureUndoSnapshot(current: WorkspaceSnapshot, next: { json: st
         result: current.result,
     };
 }
+
+export function getUndoRestoreState(snapshot: WorkspaceSnapshot, isRunning: boolean): WorkspaceSnapshot & { shouldRun: boolean } {
+    return {
+        ...snapshot,
+        result: isRunning && snapshot.http ? 'HTTP response unavailable after loading an example.' : snapshot.result,
+        shouldRun: isRunning && !snapshot.http,
+    };
+}

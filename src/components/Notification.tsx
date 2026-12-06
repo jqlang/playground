@@ -33,6 +33,8 @@ export const Notification: React.FC<NotificationProps> = ({ message, messageId, 
         onDismiss?.();
     };
 
+    if (!messageId || !message) return null;
+
     return (
         <Snackbar key={messageId ?? 'empty'} open={snackbarOpen} autoHideDuration={autoHideDuration ?? 6000} onClose={handleClose}>
             <Alert

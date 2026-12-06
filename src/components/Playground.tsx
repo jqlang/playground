@@ -10,13 +10,13 @@ import OptionsSelector from './OptionsSelector';
 import OutputEditor from './OutputEditor';
 import { ThemeProvider } from './ThemeProvider';
 import { Notification, NotificationProps } from './Notification';
-import { currentUnixTimestamp, formatJqCommand, generateMessageId, hasInputSource, normalizeLineBreaks, prettifyZodError } from '@/lib/utils';
+import { formatJqCommand, generateMessageId, hasInputSource, normalizeLineBreaks, prettifyZodError } from '@/lib/utils';
 import { JQWorker } from '@/workers';
 import { useRouter } from 'next/navigation';
 import { HttpMethodType, HttpType, Snippet, SnippetType, OptionsType, Options } from '@/schemas';
 import { SnippetCreateResponse, SnippetError } from '@/schemas/api';
 import { ZodError } from 'zod';
-import { captureUndoSnapshot, hasHttpDraftContent } from './exampleLoading';
+import { captureUndoSnapshot, getUndoRestoreState, hasHttpDraftContent, type WorkspaceSnapshot } from './exampleLoading';
 
 const runTimeout = 30000;
 
@@ -58,14 +58,16 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     const [json, setJson] = useState<string | undefined>(input?.json ?? undefined);
     const [query, setQuery] = useState<string>(input?.query || '');
     const [options, setOptions] = useState<OptionsType>(input?.options || []);
+    const [httpRestoreKey, setHttpRestoreKey] = useState(0);
 
     const [minEditorHeight, setMinEditorHeight] = useState<number>(0);
     const [minQueryEditorHeight, setQueryMinEditorHeight] = useState<number>(0);
     const [notification, setNotification] = useState<NotificationProps | undefined>(initialNotification);
 
     const workerRef = useRef<JQWorker | null>(null);
-    const skippedRunStateRef = useRef<{ http: HttpType; query: string; options: OptionsType } | null>(null);
+    const skippedRunStateRef = useRef<Pick<WorkspaceSnapshot, 'json' | 'http' | 'query' | 'options'> | null>(null);
     const runIdRef = useRef<number | null>(null);
+    const nextRunIdRef = useRef(0);
     const runTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
     const terminateWorker = useCallback(() => {
@@ -135,18 +137,20 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
         if (!hasInputSource(json, http, options) || query === '') return;
 
         setResult('Running...');
-        const runId = currentUnixTimestamp();
+        const runId = ++nextRunIdRef.current;
         runIdRef.current = runId;
 
         runTimeoutRef.current = setTimeout(() => {
             runJQ(runId, json, http, query, options, runTimeout)
                 .then(result => {
                     if (runIdRef.current === result.runId) {
+                        runIdRef.current = null;
                         setResult(result.result);
                     }
                 })
                 .catch(error => {
                     if (runIdRef.current === error.runId) {
+                        runIdRef.current = null;
                         setResult(`Error: ${error.message}`);
                     }
                 });
@@ -155,7 +159,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
 
     useEffect(() => {
         const skipped = skippedRunStateRef.current;
-        if (skipped && http === skipped.http && query === skipped.query && options === skipped.options) {
+        if (skipped && json === skipped.json && http === skipped.http && query === skipped.query && options === skipped.options) {
             return;
         }
         skippedRunStateRef.current = null;
@@ -228,6 +232,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     }, [json, http, query, options, router]);
 
     const onExampleClick = useCallback((exampleJson: string, exampleQuery: string) => {
+        const isRunning = runIdRef.current !== null;
         let snapshot = captureUndoSnapshot({ json, http, query, options, result }, { json: exampleJson, query: exampleQuery });
         setJson(exampleJson);
         setQuery(exampleQuery);
@@ -250,24 +255,16 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
             onAction: () => {
                 if (undone || !snapshot) return;
                 undone = true;
-                if (snapshot.http !== undefined) {
-                    const restoredHttp = { ...snapshot.http };
-                    const restoredOptions = [...snapshot.options];
-                    clearRunTimeout();
-                    terminateWorker();
-                    skippedRunStateRef.current = { http: restoredHttp, query: snapshot.query, options: restoredOptions };
-                    setResult(snapshot.result);
-                    setJson(snapshot.json);
-                    setHttp(restoredHttp);
-                    setQuery(snapshot.query);
-                    setOptions(restoredOptions);
-                } else {
-                    skippedRunStateRef.current = null;
-                    setJson(snapshot.json);
-                    setHttp(undefined);
-                    setQuery(snapshot.query);
-                    setOptions([...snapshot.options]);
-                }
+                const restored = getUndoRestoreState(snapshot, isRunning);
+                clearRunTimeout();
+                terminateWorker();
+                skippedRunStateRef.current = restored.shouldRun ? null : restored;
+                setResult(restored.result);
+                setJson(restored.json);
+                setHttp(restored.http);
+                setQuery(restored.query);
+                setOptions(restored.options);
+                if (restored.http) setHttpRestoreKey(key => key + 1);
             },
             onDismiss: () => {
                 snapshot = null;
@@ -304,7 +301,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                         </Box>
                     </Box>
                     <Box sx={getPlaygroundAreaSx('json', minEditorHeight)}>
-                        <JSONEditor json={json} http={http} handleJSONChange={handleJSONEditorChange} handleHTTPChange={handleHttp} />
+                        <JSONEditor json={json} http={http} httpRestoreKey={httpRestoreKey} handleJSONChange={handleJSONEditorChange} handleHTTPChange={handleHttp} />
                     </Box>
                     <Box sx={getPlaygroundAreaSx('output', minEditorHeight)}>
                         <OutputEditor result={result} />

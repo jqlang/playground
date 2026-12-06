@@ -6,6 +6,7 @@ import {
     buildExampleHref,
     isPlainLeftClick,
     captureUndoSnapshot,
+    getUndoRestoreState,
     type WorkspaceSnapshot,
 } from './exampleLoading';
 
@@ -192,5 +193,54 @@ describe('captureUndoSnapshot', () => {
 
         http.url = 'https://mutated.example.com';
         expect(snapshot?.http?.url).toBe('https://example.com/data.json');
+    });
+});
+
+describe('getUndoRestoreState', () => {
+    const local: WorkspaceSnapshot = {
+        json: undefined,
+        http: undefined,
+        query: 'now',
+        options: ['-n'],
+        result: '1796534766.865',
+    };
+
+    it('preserves a settled null-input result instead of running a nondeterministic query again', () => {
+        expect(getUndoRestoreState(local, false)).toEqual({ ...local, shouldRun: false });
+    });
+
+    it('preserves a settled JSON result instead of running its query again', () => {
+        const snapshot: WorkspaceSnapshot = { ...local, json: '{}', options: [] };
+        expect(getUndoRestoreState(snapshot, false)).toEqual({ ...snapshot, shouldRun: false });
+    });
+
+    it('reruns interrupted local work so it can finish', () => {
+        const snapshot = { ...local, result: 'Running...' };
+        expect(getUndoRestoreState(snapshot, true)).toEqual({ ...snapshot, shouldRun: true });
+    });
+
+    it('replaces an interrupted HTTP result with a terminal message without replaying the request', () => {
+        const snapshot: WorkspaceSnapshot = {
+            ...local,
+            http: { method: 'POST', url: 'https://example.com', body: '{"n":1}' },
+            options: [],
+            result: 'Running...',
+        };
+        expect(getUndoRestoreState(snapshot, true)).toEqual({
+            ...snapshot,
+            result: 'HTTP response unavailable after loading an example.',
+            shouldRun: false,
+        });
+    });
+
+    it('preserves settled HTTP output verbatim even when it is literally Running...', () => {
+        const snapshot: WorkspaceSnapshot = {
+            ...local,
+            http: { method: 'POST', url: 'https://example.com' },
+            query: '.message',
+            options: ['-r'],
+            result: 'Running...',
+        };
+        expect(getUndoRestoreState(snapshot, false)).toEqual({ ...snapshot, shouldRun: false });
     });
 });

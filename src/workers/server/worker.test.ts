@@ -5,6 +5,21 @@ import path from 'path';
 const workerFn = require(path.join(process.cwd(), 'src/workers/server/worker.cjs'));
 
 describe('worker.cjs', () => {
+    it('executes multiline CRLF queries', async () => {
+        const result = await workerFn({ json: '{"a": {"b": 3}}', query: '.a\r\n| .b\r\n', options: undefined });
+        expect(result).toBe('3');
+    });
+
+    it('normalizes bare CR after a comment in query', async () => {
+        const result = await workerFn({ json: '', query: '# comment\r1 + 2', options: ['-n'] });
+        expect(result).toBe('3');
+    });
+
+    it('preserves CRLF inside raw input json (-R)', async () => {
+        const result = await workerFn({ json: 'foo\r\nbar\r\n', query: '.', options: ['-R'] });
+        expect(result).toBe('"foo\\r"\n"bar\\r"');
+    });
+
     it('executes basic jq query', async () => {
         const result = await workerFn({ json: '{"test": 123}', query: '.test', options: undefined });
         expect(result).toBe('123');

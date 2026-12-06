@@ -4,6 +4,7 @@
 // does not. loadJq fetches that URL once; raw() is then synchronous.
 import { loadJq, type Jq } from 'jq-wasm';
 import wasmUrl from 'jq-wasm/jq.wasm';
+import { normalizeLineBreaks } from '../../lib/utils';
 
 let jqPromise: Promise<Jq> | null = null;
 function getJq(): Promise<Jq> {
@@ -17,6 +18,6 @@ export async function executeJq(
     options?: string[] | null
 ): Promise<string> {
     const jq = await getJq();
-    const { stdout, stderr } = jq.raw(json, query, options ?? undefined);
+    const { stdout, stderr } = jq.raw(json, normalizeLineBreaks(query), options ?? undefined);
     return stdout + (stderr ? (stdout.length ? "\n" + stderr : stderr) : "");
 }

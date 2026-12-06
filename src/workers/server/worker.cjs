@@ -16,6 +16,6 @@ function getJq() {
 
 module.exports = async function({ json, query, options }) {
     const jq = await getJq();
-    const { stdout, stderr } = jq.raw(json, query, options ?? undefined);
+    const { stdout, stderr } = jq.raw(json, query.replace(/\r\n|\r/g, '\n'), options ?? undefined);
     return stdout + (stderr ? (stdout.length ? "\n" + stderr : stderr) : "");
 };

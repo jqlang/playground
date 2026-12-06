@@ -2,6 +2,23 @@ import { describe, it, expect } from 'vitest';
 import { executeJq } from './jq';
 
 describe('executeJq', () => {
+    describe('line ending normalization', () => {
+        it('executes multiline CRLF queries', async () => {
+            const result = await executeJq('{"a": {"b": 3}}', '.a\r\n| .b\r\n');
+            expect(result).toBe('3');
+        });
+
+        it('normalizes bare CR after a comment so the following expression runs', async () => {
+            const result = await executeJq('', '# comment\r1 + 2', ['-n']);
+            expect(result).toBe('3');
+        });
+
+        it('preserves CRLF inside raw input json (-R)', async () => {
+            const result = await executeJq('foo\r\nbar\r\n', '.', ['-R']);
+            expect(result).toBe('"foo\\r"\n"bar\\r"');
+        });
+    });
+
     describe('basic queries', () => {
         it('executes identity query', async () => {
             const result = await executeJq('{"a": 1}', '.', ['-c']);

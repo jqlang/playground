@@ -1,8 +1,9 @@
 'use client'
 
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { Box, Container, Grid, Link, Paper, Typography } from '@mui/material';
+import { Box, Container, Link, Paper, Typography } from '@mui/material';
 import Header from './Header';
+import { PLAYGROUND_CONTAINER_SX, getPlaygroundAreaSx } from './playgroundLayout';
 import JSONEditor from './JSONEditor';
 import QueryEditor from './QueryEditor';
 import OptionsSelector from './OptionsSelector';
@@ -249,43 +250,22 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                     minWidth: '100%',
                 }}
             >
-                <Grid
-                    container
-                    spacing={2}
-                    sx={{
-                        flexGrow: 1,
-                        minWidth: '100%',
-                    }}
-                >
-                    <Grid size={{ xs: 12, md: 6 }} sx={{ display: 'flex', flexDirection: 'column' }}>
-                        <Grid container spacing={1} sx={{ flexGrow: 1 }}>
-                            <Grid
-                                size={12}
-                                sx={{ display: 'flex', flexDirection: 'column', minHeight: minQueryEditorHeight }}
-                            >
-                                <QueryEditor value={query} handleChange={handleQueryEditorChange} />
-                            </Grid>
-                        </Grid>
+                <Box sx={PLAYGROUND_CONTAINER_SX}>
+                    <Box sx={getPlaygroundAreaSx('query')}>
+                        <Box sx={{ display: 'flex', flexDirection: 'column', flexGrow: 1, minHeight: minQueryEditorHeight }}>
+                            <QueryEditor value={query} handleChange={handleQueryEditorChange} />
+                        </Box>
                         <Box>
                             <OptionsSelector options={options} setOptions={handleOptionsSelectorChange} />
                         </Box>
-                        <Grid container spacing={1} sx={{ flexGrow: 1 }}>
-                            <Grid
-                                size={12}
-                                sx={{ display: 'flex', flexDirection: 'column', minHeight: minEditorHeight }}
-                            >
-                                <JSONEditor json={json} http={http} handleJSONChange={handleJSONEditorChange} handleHTTPChange={handleHttp} />
-                            </Grid>
-                        </Grid>
-                    </Grid>
-                    <Grid size={{ xs: 12, md: 6 }} sx={{ display: 'flex', flexDirection: 'column' }}>
-                        <Grid container sx={{ flexGrow: 1 }}>
-                            <Grid size={12} sx={{ display: 'flex', flexDirection: 'column', minHeight: minEditorHeight }}>
-                                <OutputEditor result={result} />
-                            </Grid>
-                        </Grid>
-                    </Grid>
-                </Grid>
+                    </Box>
+                    <Box sx={getPlaygroundAreaSx('json', minEditorHeight)}>
+                        <JSONEditor json={json} http={http} handleJSONChange={handleJSONEditorChange} handleHTTPChange={handleHttp} />
+                    </Box>
+                    <Box sx={getPlaygroundAreaSx('output', minEditorHeight)}>
+                        <OutputEditor result={result} />
+                    </Box>
+                </Box>
                 <Box sx={{ textAlign: 'center' }}>
                     <Typography variant="body1" sx={{ color: 'text.secondary' }}>
                         jq playground is open-source and licensed under the MIT license.<br />

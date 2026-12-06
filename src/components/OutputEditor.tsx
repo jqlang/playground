@@ -20,7 +20,7 @@ const OutputEditor: React.FC<OutputEditorProps> = ({ output }) => {
             content: (
                 <Box sx={{ position: 'relative', height: '100%', width: '100%' }}>
                     <Box sx={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-                        <Box sx={{ flex: '1 1 0', minHeight: 80, width: '100%', minWidth: 0, overflow: 'hidden' }}>
+                        <Box sx={{ flex: '1 1 0', minHeight: 'min(80px, 55%)', width: '100%', minWidth: 0, overflow: 'hidden' }}>
                             <Editor language="json" readOnly={true} value={output.stdout} />
                         </Box>
                         {output.stderr.length > 0 && (

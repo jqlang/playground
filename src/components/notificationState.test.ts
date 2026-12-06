@@ -30,6 +30,19 @@ describe('resolveAutoHideDuration', () => {
 });
 
 describe('combined hover + focus pause state & MUI timer props', () => {
+    it('ignores hover/focus transitions while closing so exit fade never resets the progress bar, while still allowing reset', () => {
+        const hovered = transitionPauseState(INITIAL_PAUSE_STATE, 'mouseEnter');
+        expect(transitionPauseState(hovered, 'mouseLeave', false)).toBe(hovered);
+        expect(transitionPauseState(hovered, 'blur', false)).toBe(hovered);
+        expect(transitionPauseState(hovered, 'mouseEnter', false)).toBe(hovered);
+        expect(transitionPauseState(hovered, 'focus', false)).toBe(hovered);
+        expect(transitionPauseState(hovered, 'reset', false)).toEqual({
+            isHovered: false,
+            isFocused: false,
+            timerCycle: 1,
+        });
+    });
+
     it('keeps autoHideDuration null when pointer leaves while focus remains, and resumes only when both end', () => {
         let state = INITIAL_PAUSE_STATE;
         expect(isNotificationPaused(state)).toBe(false);
@@ -69,6 +82,19 @@ describe('combined hover + focus pause state & MUI timer props', () => {
 });
 
 describe('display & exit transition state machine', () => {
+    it('ignores repeated close calls while exiting and refreshes active props without resetting open', () => {
+        type Msg = { messageId?: string; message?: string; autoHideDuration?: number | null };
+        let state = createInitialDisplayState<Msg>();
+        state = syncDisplayedNotification(state, { messageId: 'm1', message: 'Error', autoHideDuration: undefined });
+        state = syncDisplayedNotification(state, { messageId: 'm1', message: 'Error', autoHideDuration: null });
+        expect(state.open).toBe(true);
+        expect(state.displayed?.autoHideDuration).toBeNull();
+
+        const closedOnce = closeDisplayedNotification(state);
+        const closedTwice = closeDisplayedNotification(closedOnce);
+        expect(closedTwice).toBe(closedOnce);
+    });
+
     it('retains displayed payload during exit, ignores stale onExited after replacement, and never re-opens a closed messageId', () => {
         type Msg = { messageId?: string; message?: string };
         let state = createInitialDisplayState<Msg>();

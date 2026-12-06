@@ -22,7 +22,8 @@ export function isNotificationPaused(state: NotificationPauseState): boolean {
     return state.isHovered || state.isFocused;
 }
 
-export function transitionPauseState(state: NotificationPauseState, event: NotificationPauseEvent): NotificationPauseState {
+export function transitionPauseState(state: NotificationPauseState, event: NotificationPauseEvent, isOpen = true): NotificationPauseState {
+    if (!isOpen && event !== 'reset') return state;
     if (event === 'reset') {
         return { isHovered: false, isFocused: false, timerCycle: state.timerCycle + 1 };
     }

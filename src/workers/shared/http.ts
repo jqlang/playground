@@ -1,11 +1,11 @@
 import type { HttpType } from '@/schemas';
-import { executeJq } from './jq';
+import { executeJq, type JqExecutionResult } from './jq';
 
 export async function executeHttp(
     http: HttpType,
     query: string,
     options?: string[] | null
-): Promise<string> {
+): Promise<JqExecutionResult> {
     if (!http) {
         throw new Error('HTTP input is undefined');
     }

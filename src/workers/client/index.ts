@@ -1,6 +1,6 @@
 import * as Comlink from "comlink";
 import type { WorkerInterface } from "./entry";
-import { executeJq } from "../shared/jq";
+import { executeJq, type JqExecutionResult } from "../shared/jq";
 import { executeHttp } from "../shared/http";
 import { Snippet, SnippetType } from "@/schemas";
 
@@ -29,12 +29,12 @@ export class JQWorker {
         }
     }
 
-    async run(input: SnippetType): Promise<string> {
+    async run(input: SnippetType): Promise<JqExecutionResult> {
         // Validate input using Zod
         const validatedInput = Snippet.parse(input);
         const timeoutPromise = this.createTimeoutPromise();
 
-        let resultPromise: Promise<string>;
+        let resultPromise: Promise<JqExecutionResult>;
         if (this.#worker) {
             resultPromise = this.runWithWorker(validatedInput);
         } else {
@@ -53,7 +53,7 @@ export class JQWorker {
         });
     }
 
-    private runWithWorker(input: SnippetType): Promise<string> {
+    private runWithWorker(input: SnippetType): Promise<JqExecutionResult> {
         if (input.http) {
             return this.#worker!.http(input.http, input.query, input.options);
         } else {
@@ -61,7 +61,7 @@ export class JQWorker {
         }
     }
 
-    private runWithoutWorker(input: SnippetType): Promise<string> {
+    private runWithoutWorker(input: SnippetType): Promise<JqExecutionResult> {
         if (input.http) {
             return executeHttp(input.http, input.query, input.options);
         } else {

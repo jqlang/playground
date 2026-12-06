@@ -18,6 +18,9 @@ import { SnippetCreateResponse, SnippetError } from '@/schemas/api';
 import { ZodError } from 'zod';
 import { captureUndoSnapshot, getUndoRestoreState, hasHttpDraftContent, type WorkspaceSnapshot } from './exampleLoading';
 
+import { EMPTY_OUTPUT, RUNNING_OUTPUT, fromClientError, fromJqExecutionResult, type PlaygroundOutput } from './outputState';
+import type { JqExecutionResult } from '@/workers/shared/jq';
+
 const runTimeout = 30000;
 
 class RunError extends Error {
@@ -30,8 +33,8 @@ class RunError extends Error {
 
 class RunResult {
     runId: number;
-    result: string;
-    constructor(runID: number, result: string) {
+    result: JqExecutionResult;
+    constructor(runID: number, result: JqExecutionResult) {
         this.runId = runID;
         this.result = result;
     }
@@ -52,7 +55,7 @@ export function Playground({ input, initialNotification }: PlaygroundProps) {
 
 function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     const router = useRouter();
-    const [result, setResult] = useState<string>('');
+    const [output, setOutput] = useState<PlaygroundOutput>(EMPTY_OUTPUT);
 
     const [http, setHttp] = useState<HttpType | undefined>(input?.http ?? undefined);
     const [json, setJson] = useState<string | undefined>(input?.json ?? undefined);
@@ -132,11 +135,12 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
 
     const handleJQRun = useCallback((json: string | undefined, http: HttpType | undefined, query: string, options: string[]) => {
         clearRunTimeout();
-        setResult('');
+        terminateWorker();
+        setOutput(EMPTY_OUTPUT);
 
         if (!hasInputSource(json, http, options) || query === '') return;
 
-        setResult('Running...');
+        setOutput(RUNNING_OUTPUT);
         const runId = ++nextRunIdRef.current;
         runIdRef.current = runId;
 
@@ -145,17 +149,17 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                 .then(result => {
                     if (runIdRef.current === result.runId) {
                         runIdRef.current = null;
-                        setResult(result.result);
+                        setOutput(fromJqExecutionResult(result.result));
                     }
                 })
                 .catch(error => {
                     if (runIdRef.current === error.runId) {
                         runIdRef.current = null;
-                        setResult(`Error: ${error.message}`);
+                        setOutput(fromClientError(error.message));
                     }
                 });
         }, 500);
-    }, [clearRunTimeout, runJQ]);
+    }, [clearRunTimeout, terminateWorker, runJQ]);
 
     useEffect(() => {
         const skipped = skippedRunStateRef.current;
@@ -233,7 +237,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
 
     const onExampleClick = useCallback((exampleJson: string, exampleQuery: string) => {
         const isRunning = runIdRef.current !== null;
-        let snapshot = captureUndoSnapshot({ json, http, query, options, result }, { json: exampleJson, query: exampleQuery });
+        let snapshot = captureUndoSnapshot({ json, http, query, options, output }, { json: exampleJson, query: exampleQuery });
         setJson(exampleJson);
         setQuery(exampleQuery);
         setHttp(undefined);
@@ -259,7 +263,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                 clearRunTimeout();
                 terminateWorker();
                 skippedRunStateRef.current = restored.shouldRun ? null : restored;
-                setResult(restored.result);
+                setOutput(restored.output);
                 setJson(restored.json);
                 setHttp(restored.http);
                 setQuery(restored.query);
@@ -271,7 +275,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                 setNotification(prev => (prev?.messageId === messageId ? undefined : prev));
             },
         });
-    }, [json, http, query, options, result, clearRunTimeout, terminateWorker]);
+    }, [json, http, query, options, output, clearRunTimeout, terminateWorker]);
 
     const onCopyClick = useCallback(() => {
         navigator.clipboard.writeText(formatJqCommand(query, options))
@@ -304,7 +308,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                         <JSONEditor json={json} http={http} httpRestoreKey={httpRestoreKey} handleJSONChange={handleJSONEditorChange} handleHTTPChange={handleHttp} />
                     </Box>
                     <Box sx={getPlaygroundAreaSx('output', minEditorHeight)}>
-                        <OutputEditor result={result} />
+                        <OutputEditor output={output} />
                     </Box>
                 </Box>
                 <Box sx={{ textAlign: 'center' }}>

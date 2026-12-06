@@ -34,7 +34,7 @@ describe('executeHttp', () => {
                 new URL('https://api.example.com/data'),
                 { method: 'GET', headers: expect.any(Headers), body: undefined }
             );
-            expect(result).toBe('"test"');
+            expect(result).toEqual({ stdout: '"test"', stderr: '', exitCode: 0 });
         });
 
         it('executes POST request with body', async () => {
@@ -51,7 +51,7 @@ describe('executeHttp', () => {
                 new URL('https://api.example.com/data'),
                 { method: 'POST', headers: expect.any(Headers), body: '{"input": "value"}' }
             );
-            expect(result).toBe('42');
+            expect(result).toEqual({ stdout: '42', stderr: '', exitCode: 0 });
         });
     });
 
@@ -133,7 +133,7 @@ describe('executeHttp', () => {
 
             const result = await executeHttp(http, '.users[0].name');
 
-            expect(result).toBe('"Alice"');
+            expect(result).toEqual({ stdout: '"Alice"', stderr: '', exitCode: 0 });
         });
 
         it('passes options to jq', async () => {
@@ -145,7 +145,15 @@ describe('executeHttp', () => {
 
             const result = await executeHttp(http, '.value', ['-r']);
 
-            expect(result).toBe('test');
+            expect(result).toEqual({ stdout: 'test', stderr: '', exitCode: 0 });
         });
     });
+    it('preserves separate streams from the HTTP response query', async () => {
+        const http: HttpType = { method: 'GET', url: 'https://api.example.com/data' };
+        mockFetch.mockResolvedValue(createMockResponse({ name: 'Alice' }));
+        expect(await executeHttp(http, 'debug | .name')).toEqual({
+            stdout: '"Alice"', stderr: '["DEBUG:",{"name":"Alice"}]', exitCode: 0,
+        });
+    });
+
 });

@@ -1,3 +1,4 @@
+import { EMPTY_OUTPUT, sanitizeOutputForSnapshot, type PlaygroundOutput } from './outputState';
 import type { HttpMethodType, HttpType, OptionsType } from '@/schemas';
 
 export interface CheatsheetExample {
@@ -27,7 +28,7 @@ export interface WorkspaceSnapshot {
     http: HttpType | undefined;
     query: string;
     options: OptionsType;
-    result: string;
+    output: PlaygroundOutput;
 }
 
 export interface ClickEventLike {
@@ -66,14 +67,14 @@ export function captureUndoSnapshot(current: WorkspaceSnapshot, next: { json: st
         http: hasHttp && current.http ? { ...current.http } : undefined,
         query: current.query,
         options: [...current.options],
-        result: current.result,
+        output: sanitizeOutputForSnapshot(current.output),
     };
 }
 
 export function getUndoRestoreState(snapshot: WorkspaceSnapshot, isRunning: boolean): WorkspaceSnapshot & { shouldRun: boolean } {
     return {
         ...snapshot,
-        result: isRunning && snapshot.http ? 'HTTP response unavailable after loading an example.' : snapshot.result,
+        output: isRunning && snapshot.http ? { ...EMPTY_OUTPUT } : snapshot.output,
         shouldRun: isRunning && !snapshot.http,
     };
 }

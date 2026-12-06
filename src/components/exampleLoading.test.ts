@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Snippet } from '@/schemas';
+import { EMPTY_OUTPUT, RUNNING_OUTPUT, fromJqExecutionResult } from './outputState';
 import {
     CHEATSHEET_EXAMPLES,
     hasHttpDraftContent,
@@ -81,19 +82,19 @@ describe('captureUndoSnapshot', () => {
     it('returns null for a blank, whitespace-only, or untouched GET HTTP workspace', () => {
         expect(
             captureUndoSnapshot(
-                { json: undefined, http: undefined, query: '', options: [], result: '' },
+                { json: undefined, http: undefined, query: '', options: [], output: fromJqExecutionResult({ stdout: '', stderr: '', exitCode: 0 }) },
                 nextExample
             )
         ).toBeNull();
         expect(
             captureUndoSnapshot(
-                { json: '  \n ', http: undefined, query: '   ', options: [], result: '' },
+                { json: '  \n ', http: undefined, query: '   ', options: [], output: fromJqExecutionResult({ stdout: '', stderr: '', exitCode: 0 }) },
                 nextExample
             )
         ).toBeNull();
         expect(
             captureUndoSnapshot(
-                { json: undefined, http: { method: 'GET', url: '  ' }, query: '', options: [], result: '' },
+                { json: undefined, http: { method: 'GET', url: '  ' }, query: '', options: [], output: fromJqExecutionResult({ stdout: '', stderr: '', exitCode: 0 }) },
                 nextExample
             )
         ).toBeNull();
@@ -102,7 +103,7 @@ describe('captureUndoSnapshot', () => {
     it('returns null when the workspace already matches the clicked example with no options or HTTP', () => {
         expect(
             captureUndoSnapshot(
-                { json: nextExample.json, http: undefined, query: nextExample.query, options: [], result: '"baz"' },
+                { json: nextExample.json, http: undefined, query: nextExample.query, options: [], output: fromJqExecutionResult({ stdout: '"baz"', stderr: '', exitCode: 0 }) },
                 nextExample
             )
         ).toBeNull();
@@ -114,7 +115,7 @@ describe('captureUndoSnapshot', () => {
             http: undefined,
             query: nextExample.query,
             options: ['-r'],
-            result: 'baz',
+            output: fromJqExecutionResult({ stdout: 'baz', stderr: '', exitCode: 0 }),
         };
         const snapshot = captureUndoSnapshot(current, nextExample);
         expect(snapshot).toEqual(current);
@@ -129,7 +130,7 @@ describe('captureUndoSnapshot', () => {
             http: undefined,
             query: '1 + 1',
             options: ['-n'],
-            result: '2',
+            output: fromJqExecutionResult({ stdout: '2', stderr: '', exitCode: 0 }),
         };
         expect(captureUndoSnapshot(current, nextExample)).toEqual(current);
     });
@@ -140,7 +141,7 @@ describe('captureUndoSnapshot', () => {
             http: { method: 'GET', url: '  ' },
             query: '',
             options: ['-n'],
-            result: '2',
+            output: fromJqExecutionResult({ stdout: '2', stderr: '', exitCode: 0 }),
         };
         expect(captureUndoSnapshot(current, nextExample)).toEqual({
             ...current,
@@ -154,7 +155,7 @@ describe('captureUndoSnapshot', () => {
             http: undefined,
             query: '',
             options: [],
-            result: '',
+            output: fromJqExecutionResult({ stdout: '', stderr: '', exitCode: 0 }),
         };
         expect(captureUndoSnapshot(current, nextExample)).toEqual(current);
     });
@@ -171,7 +172,7 @@ describe('captureUndoSnapshot', () => {
             http: draftHttp,
             query: '',
             options: [],
-            result: '',
+            output: fromJqExecutionResult({ stdout: '', stderr: '', exitCode: 0 }),
         };
         expect(captureUndoSnapshot(draftCurrent, nextExample)).toEqual(draftCurrent);
 
@@ -186,7 +187,7 @@ describe('captureUndoSnapshot', () => {
             http,
             query: '.a',
             options: ['-c'],
-            result: '"created"',
+            output: fromJqExecutionResult({ stdout: '"created"', stderr: '', exitCode: 0 }),
         };
         const snapshot = captureUndoSnapshot(current, nextExample);
         expect(snapshot).toEqual(current);
@@ -194,6 +195,26 @@ describe('captureUndoSnapshot', () => {
         http.url = 'https://mutated.example.com';
         expect(snapshot?.http?.url).toBe('https://example.com/data.json');
     });
+    it('clones completed stdout, stderr, and exit code independently', () => {
+        const current: WorkspaceSnapshot = {
+            json: '{"a":1}', http: undefined, query: 'debug | .a', options: [],
+            output: fromJqExecutionResult({ stdout: '1', stderr: '["DEBUG:",{"a":1}]', exitCode: 0 }),
+        };
+        const snapshot = captureUndoSnapshot(current, nextExample);
+        expect(snapshot?.output).toEqual(current.output);
+        expect(snapshot?.output).not.toBe(current.output);
+        current.output.stderr = 'changed';
+        expect(snapshot?.output.stderr).toBe('["DEBUG:",{"a":1}]');
+    });
+
+    it('sanitizes running output before capture', () => {
+        const snapshot = captureUndoSnapshot({
+            json: '{}', http: undefined, query: '.', options: [], output: RUNNING_OUTPUT,
+        }, nextExample);
+        expect(snapshot?.output).toEqual(EMPTY_OUTPUT);
+        expect(snapshot?.output).not.toBe(EMPTY_OUTPUT);
+    });
+
 });
 
 describe('getUndoRestoreState', () => {
@@ -202,7 +223,7 @@ describe('getUndoRestoreState', () => {
         http: undefined,
         query: 'now',
         options: ['-n'],
-        result: '1796534766.865',
+        output: fromJqExecutionResult({ stdout: '1796534766.865', stderr: '', exitCode: 0 }),
     };
 
     it('preserves a settled null-input result instead of running a nondeterministic query again', () => {
@@ -215,20 +236,20 @@ describe('getUndoRestoreState', () => {
     });
 
     it('reruns interrupted local work so it can finish', () => {
-        const snapshot = { ...local, result: 'Running...' };
+        const snapshot = { ...local, output: RUNNING_OUTPUT };
         expect(getUndoRestoreState(snapshot, true)).toEqual({ ...snapshot, shouldRun: true });
     });
 
-    it('replaces an interrupted HTTP result with a terminal message without replaying the request', () => {
+    it('restores empty output for interrupted HTTP work without replaying the request', () => {
         const snapshot: WorkspaceSnapshot = {
             ...local,
             http: { method: 'POST', url: 'https://example.com', body: '{"n":1}' },
             options: [],
-            result: 'Running...',
+            output: RUNNING_OUTPUT,
         };
         expect(getUndoRestoreState(snapshot, true)).toEqual({
             ...snapshot,
-            result: 'HTTP response unavailable after loading an example.',
+            output: EMPTY_OUTPUT,
             shouldRun: false,
         });
     });
@@ -239,7 +260,7 @@ describe('getUndoRestoreState', () => {
             http: { method: 'POST', url: 'https://example.com' },
             query: '.message',
             options: ['-r'],
-            result: 'Running...',
+            output: fromJqExecutionResult({ stdout: 'Running...', stderr: '', exitCode: 0 }),
         };
         expect(getUndoRestoreState(snapshot, false)).toEqual({ ...snapshot, shouldRun: false });
     });

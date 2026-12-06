@@ -16,6 +16,7 @@ import { useRouter } from 'next/navigation';
 import { HttpMethodType, HttpType, Snippet, SnippetType, OptionsType, Options } from '@/schemas';
 import { SnippetCreateResponse, SnippetError } from '@/schemas/api';
 import { ZodError } from 'zod';
+import { captureUndoSnapshot, hasHttpDraftContent } from './exampleLoading';
 
 const runTimeout = 30000;
 
@@ -63,6 +64,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     const [notification, setNotification] = useState<NotificationProps | undefined>(initialNotification);
 
     const workerRef = useRef<JQWorker | null>(null);
+    const skippedRunStateRef = useRef<{ http: HttpType; query: string; options: OptionsType } | null>(null);
     const runIdRef = useRef<number | null>(null);
     const runTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -152,6 +154,11 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     }, [clearRunTimeout, runJQ]);
 
     useEffect(() => {
+        const skipped = skippedRunStateRef.current;
+        if (skipped && http === skipped.http && query === skipped.query && options === skipped.options) {
+            return;
+        }
+        skippedRunStateRef.current = null;
         handleJQRun(json, http, query, options);
     }, [json, http, query, options, handleJQRun]);
 
@@ -161,7 +168,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     }, [setJson, setHttp]);
 
     const handleQueryEditorChange = useCallback((value: string | undefined) => {
-        if (value) setQuery(value);
+        setQuery(value ?? '');
     }, [setQuery]);
 
     const handleOptionsSelectorChange = useCallback((options: string[]) => {
@@ -170,19 +177,13 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     }, [setOptions]);
 
     const handleHttp = useCallback((method: HttpMethodType, url?: string, headers?: string, body?: string) => {
-        if (url === undefined) {
+        const nextHttp: HttpType = { method, url: url || '', headers, body };
+        if (!hasHttpDraftContent(nextHttp)) {
+            setHttp(prev => (prev === undefined ? prev : undefined));
             return;
         }
-
-        const http: HttpType = {
-            method,
-            url: url || '',
-            headers,
-            body,
-        };
-
-        setHttp(http);
-        setJson(undefined);
+        setHttp(prev => (prev && prev.method === nextHttp.method && prev.url === nextHttp.url && prev.headers === nextHttp.headers && prev.body === nextHttp.body ? prev : nextHttp));
+        setJson(prev => (prev === undefined ? prev : undefined));
     }, [setHttp, setJson]);
 
     const handleShare = useCallback(async () => {
@@ -226,11 +227,54 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
         }
     }, [json, http, query, options, router]);
 
-    const onExampleClick = useCallback((json: string, query: string) => {
-        setJson(json);
-        setQuery(query);
+    const onExampleClick = useCallback((exampleJson: string, exampleQuery: string) => {
+        let snapshot = captureUndoSnapshot({ json, http, query, options, result }, { json: exampleJson, query: exampleQuery });
+        setJson(exampleJson);
+        setQuery(exampleQuery);
         setHttp(undefined);
-    }, [setJson, setQuery, setHttp]);
+        setOptions([]);
+
+        if (!snapshot) {
+            setNotification(prev => (prev?.actionLabel === 'Undo' ? undefined : prev));
+            return;
+        }
+
+        let undone = false;
+        const messageId = generateMessageId();
+        setNotification({
+            message: 'Loaded example',
+            messageId,
+            severity: 'info',
+            actionLabel: 'Undo',
+            autoHideDuration: 10000,
+            onAction: () => {
+                if (undone || !snapshot) return;
+                undone = true;
+                if (snapshot.http !== undefined) {
+                    const restoredHttp = { ...snapshot.http };
+                    const restoredOptions = [...snapshot.options];
+                    clearRunTimeout();
+                    terminateWorker();
+                    skippedRunStateRef.current = { http: restoredHttp, query: snapshot.query, options: restoredOptions };
+                    setResult(snapshot.result);
+                    setJson(snapshot.json);
+                    setHttp(restoredHttp);
+                    setQuery(snapshot.query);
+                    setOptions(restoredOptions);
+                } else {
+                    skippedRunStateRef.current = null;
+                    setJson(snapshot.json);
+                    setHttp(undefined);
+                    setQuery(snapshot.query);
+                    setOptions([...snapshot.options]);
+                }
+            },
+            onDismiss: () => {
+                snapshot = null;
+                setNotification(prev => (prev?.messageId === messageId ? undefined : prev));
+            },
+        });
+    }, [json, http, query, options, result, clearRunTimeout, terminateWorker]);
 
     const onCopyClick = useCallback(() => {
         navigator.clipboard.writeText(formatJqCommand(query, options))
@@ -278,7 +322,15 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                         &nbsp;on GitHub.
                     </Typography>
                 </Box>
-                <Notification message={notification?.message} messageId={notification?.messageId} severity={notification?.severity} />
+                <Notification
+                    message={notification?.message}
+                    messageId={notification?.messageId}
+                    severity={notification?.severity}
+                    actionLabel={notification?.actionLabel}
+                    onAction={notification?.onAction}
+                    onDismiss={notification?.onDismiss}
+                    autoHideDuration={notification?.autoHideDuration}
+                />
             </Container>
         </Box>
     );

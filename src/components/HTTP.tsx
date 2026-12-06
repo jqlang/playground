@@ -13,7 +13,7 @@ const HTTP: React.FC<HTTPProps> = ({ value, handleHttp }) => {
     const theme = useTheme();
 
     const [method, setMethod] = useState<HttpMethodType>(value?.method || 'GET');
-    const [url, setUrl] = useState<string | undefined>(value?.url);
+    const [url, setUrl] = useState<string>(value?.url ?? '');
     const [headers, setHeaders] = useState<string | undefined>(value?.headers);
     const [body, setBody] = useState<string | undefined>(value?.body);
 

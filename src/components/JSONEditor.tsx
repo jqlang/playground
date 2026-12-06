@@ -13,7 +13,7 @@ interface JSONEditorProps {
 const JSONEditor: React.FC<JSONEditorProps> = ({ json, http, handleJSONChange, handleHTTPChange }) => {
     return (
         <TabList tabs={[
-            { label: "JSON", value: "editor", active: !!json, content: <Editor handleChange={handleJSONChange} value={json} language="json" readOnly={false} /> },
+            { label: "JSON", value: "editor", active: !!json, content: <Editor handleChange={handleJSONChange} value={json ?? ''} language="json" readOnly={false} /> },
             { label: "HTTP", value: "http", active: !!http, content: <HTTP handleHttp={handleHTTPChange} value={http} /> },
         ]} />
     )

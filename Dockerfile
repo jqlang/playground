@@ -2,6 +2,8 @@
 
 # NODE_VERSION is read from .node-version and passed via --build-arg
 ARG NODE_VERSION=26
+# One-time migration override; normal builds use the source-built runtime.
+ARG FLY_RUNTIME_IMAGE=runtime
 
 FROM node:${NODE_VERSION}-slim AS base
 
@@ -52,7 +54,7 @@ RUN npm prune --omit=dev
 
 
 # Final stage for app image
-FROM base
+FROM base AS runtime
 
 # Install packages needed for deployment
 RUN apt-get update -qq && \
@@ -76,3 +78,17 @@ COPY --from=build /app/prisma.config.ts /app/prisma.config.ts
 # Start the server by default, this can be overwritten at runtime
 EXPOSE 3000
 CMD [ "node", "server.js" ]
+
+
+# Official multi-platform image supplies the binary for the target architecture.
+FROM cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254 AS cloudflared
+
+FROM ${FLY_RUNTIME_IMAGE} AS fly
+COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared
+# The existing runtime may not include a system CA bundle.
+COPY --from=cloudflared /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY scripts/fly-start.mjs /app/scripts/fly-start.mjs
+CMD [ "node", "scripts/fly-start.mjs" ]
+
+# Plain docker builds retain the provider-independent entry point.
+FROM runtime AS selfhost

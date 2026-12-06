@@ -12,7 +12,7 @@ jobs:
       # then deploy the pre-built image to Fly.io
       - name: Build Docker image
         run: |
-          docker build \
+          docker build --target fly \
             --build-arg NODE_VERSION="$(cat .node-version)" \
             --build-arg NEXT_PUBLIC_SENTRY_DSN="${NEXT_PUBLIC_SENTRY_DSN}" \
             --build-arg SENTRY_AUTH_TOKEN="${SENTRY_AUTH_TOKEN}" \

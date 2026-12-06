@@ -1,0 +1,31 @@
+name: Image smoke
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .node-version
+      - package.json
+      - package-lock.json
+      - next.config.*
+      - tsconfig.json
+      - prisma.config.ts
+      - next.openapi.json
+      - openapi-gen.config.*
+      - scripts/fly-start.mjs
+      - scripts/smoke-images.py
+      - fly.toml
+      - .github/workflows/release.yaml
+      - .github/workflows/image-smoke.yaml
+permissions:
+  contents: read
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # Sequential builds share Docker's source layers. No secrets, tunnel
+      # connections, registry pushes or deploys are needed by these checks.
+      - name: Build and smoke-test default, Fly and migration images
+        run: python3 scripts/smoke-images.py

@@ -1,4 +1,4 @@
-import { Box, Typography, useTheme } from '@mui/material';
+import { Box, useTheme } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import Editor from './Editor';
 import TabList from './TabList';
@@ -30,11 +30,12 @@ const OutputEditor: React.FC<OutputEditorProps> = ({ output }) => {
                                 bgcolor: alpha(accentColor, theme.palette.mode === 'dark' ? 0.14 : 0.08),
                                 px: 1.5, py: 1, boxSizing: 'border-box',
                             }}>
-                                <Typography variant="subtitle2" sx={{ color: 'text.primary', mb: 0.5 }}>{label}</Typography>
                                 <Box component="pre" sx={{
                                     m: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
                                     fontFamily: theme.typography.body2.fontFamily, fontSize: theme.typography.body2.fontSize,
-                                    color: 'text.primary',
+                                    color: output.stderrKind === 'error'
+                                        ? (theme.palette.mode === 'dark' ? '#ff8a80' : '#c62828')
+                                        : 'text.primary',
                                 }}>{output.stderr}</Box>
                             </Box>
                         )}

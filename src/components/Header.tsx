@@ -10,9 +10,11 @@ interface HeaderProps {
     onExampleClick: (json: string, query: string) => void;
     onCopyClick: () => void;
     enableCopyButton: boolean;
+    persistNotifications: boolean;
+    onPersistNotificationsChange: (persist: boolean) => void;
 }
 
-const Header: React.FC<HeaderProps> = ({ onShare, onExampleClick, onCopyClick, enableCopyButton }) => {
+const Header: React.FC<HeaderProps> = ({ onShare, onExampleClick, onCopyClick, enableCopyButton, persistNotifications, onPersistNotificationsChange }) => {
     const [cheatsheetOpen, setCheatSheetOpen] = useState(false);
 
     const theme = useTheme();
@@ -93,7 +95,13 @@ const Header: React.FC<HeaderProps> = ({ onShare, onExampleClick, onCopyClick, e
                             </Link>
                         </IconButton>
                     </Tooltip>
-                    <CheatSheetDialog onExampleClick={handleExampleClick} open={cheatsheetOpen} onClose={handleCheatsheetClose} />
+                    <CheatSheetDialog
+                        onExampleClick={handleExampleClick}
+                        open={cheatsheetOpen}
+                        onClose={handleCheatsheetClose}
+                        persistNotifications={persistNotifications}
+                        onPersistNotificationsChange={onPersistNotificationsChange}
+                    />
                 </Box>
             </Toolbar>
         </AppBar>

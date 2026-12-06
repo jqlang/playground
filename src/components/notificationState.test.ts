@@ -13,6 +13,8 @@ import {
     finishExitNotification,
     consumeUndoRecord,
     clearUndoRecordForMessage,
+    clearNotificationForMessage,
+    getNotificationStorage,
     hasHttpChanged,
     readPersistNotificationsPreference,
     writePersistNotificationsPreference,
@@ -333,5 +335,49 @@ describe('individual notification ownership and preference contracts', () => {
             getItem: (key: string) => map.get(key) ?? null,
             setItem: () => {},
         })).toBe(true);
+    });
+});
+
+
+describe('edit-dismissal notification ownership', () => {
+    it('clears only its message and preserves a replacement arriving during exit', () => {
+        expect(clearNotificationForMessage).toBeTypeOf('function');
+        const undoM1 = { messageId: 'm1', snapshot: { query: '.orig' }, isRunning: false };
+        const activeUndoId = undoM1.messageId;
+        const undoRecord = clearUndoRecordForMessage(undoM1, activeUndoId);
+        expect(undoRecord).toBeNull();
+        expect(clearNotificationForMessage({ messageId: 'm1', message: 'Loaded example' }, activeUndoId)).toBeUndefined();
+
+        const replacement = { messageId: 'm2', message: 'Copied command' };
+        expect(consumeUndoRecord(undoRecord, 'm1').consumed).toBeNull();
+        expect(clearNotificationForMessage(replacement, activeUndoId)).toBe(replacement);
+        expect(clearNotificationForMessage(undefined, activeUndoId)).toBeUndefined();
+    });
+});
+
+describe('browser storage acquisition', () => {
+    it('falls back safely when the localStorage property itself is blocked', () => {
+        expect(getNotificationStorage).toBeTypeOf('function');
+        const blockedWindow = {
+            get localStorage(): Storage {
+                throw new Error('SecurityError: access denied');
+            },
+        };
+        expect(getNotificationStorage(blockedWindow)).toBeUndefined();
+        expect(readPersistNotificationsPreference(getNotificationStorage(blockedWindow))).toBe(false);
+        expect(() => writePersistNotificationsPreference(true, getNotificationStorage(blockedWindow))).not.toThrow();
+    });
+
+    it('provides accessible storage and supports an absent browser', () => {
+        expect(getNotificationStorage).toBeTypeOf('function');
+        const map = new Map<string, string>();
+        const storage = {
+            getItem: (key: string) => map.get(key) ?? null,
+            setItem: (key: string, value: string) => { map.set(key, value); },
+        };
+        writePersistNotificationsPreference(true, getNotificationStorage({ localStorage: storage }));
+        expect(map.get('jqplay:persistNotifications')).toBe('true');
+        expect(readPersistNotificationsPreference(getNotificationStorage({ localStorage: storage }))).toBe(true);
+        expect(getNotificationStorage()).toBeUndefined();
     });
 });

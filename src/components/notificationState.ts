@@ -93,12 +93,24 @@ export function clearUndoRecordForMessage<T>(current: UndoRecord<T> | null, mess
     return current?.messageId === messageId ? null : current;
 }
 
+export function clearNotificationForMessage<T extends { messageId?: string }>(current: T | undefined, messageId: string): T | undefined {
+    return current?.messageId === messageId ? undefined : current;
+}
+
 export function hasHttpChanged(prev: HttpType | undefined, next: HttpType): boolean {
     if (!hasHttpDraftContent(next)) return false;
     return prev === undefined || prev.method !== next.method || prev.url !== next.url || prev.headers !== next.headers || prev.body !== next.body;
 }
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
+
+export function getNotificationStorage(storageHost?: { readonly localStorage: StorageLike }): StorageLike | undefined {
+    try {
+        return storageHost?.localStorage;
+    } catch {
+        return undefined;
+    }
+}
 
 export function readPersistNotificationsPreference(storage?: StorageLike | null): boolean {
     try {

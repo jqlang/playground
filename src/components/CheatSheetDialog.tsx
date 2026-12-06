@@ -14,7 +14,9 @@ import {
     useTheme,
     IconButton,
     Box,
-    Link
+    Link,
+    Checkbox,
+    FormControlLabel
 } from '@mui/material';
 import CloseIcon from '@mui/icons-material/Close';
 
@@ -23,10 +25,12 @@ import { CHEATSHEET_EXAMPLES, buildExampleHref, isPlainLeftClick } from './examp
 interface CheatsheetDialogProps {
     open: boolean;
     onClose: () => void;
+    persistNotifications: boolean;
+    onPersistNotificationsChange: (persist: boolean) => void;
     onExampleClick: (json: string, query: string) => void;
 }
 
-const CheatsheetDialog: React.FC<CheatsheetDialogProps> = ({ open, onClose, onExampleClick }) => {
+const CheatsheetDialog: React.FC<CheatsheetDialogProps> = ({ open, onClose, onExampleClick, persistNotifications, onPersistNotificationsChange }) => {
     const theme = useTheme();
 
     return (
@@ -38,6 +42,18 @@ const CheatsheetDialog: React.FC<CheatsheetDialogProps> = ({ open, onClose, onEx
                 </IconButton>
             </DialogTitle>
             <DialogContent dividers>
+                <Box sx={{ mb: 1.5 }}>
+                    <FormControlLabel
+                        control={
+                            <Checkbox
+                                size="small"
+                                checked={persistNotifications}
+                                onChange={(_, checked) => onPersistNotificationsChange(checked)}
+                            />
+                        }
+                        label="Keep notifications open until dismissed"
+                    />
+                </Box>
                 <TableContainer component={Paper} sx={{ bgcolor: 'background.default' }}>
                     <Table>
                         <TableHead>

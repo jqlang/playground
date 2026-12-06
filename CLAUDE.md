@@ -62,7 +62,7 @@ Single `snippets` table with content-addressed slugs (SHA256 hash of json+http+q
 
 - **Framework**: Next.js 15 with App Router
 - **UI**: Material-UI v6 with Emotion
-- **Editor**: Monaco Editor (self-hosted, optimized bundle in /public)
+- **Editor**: Monaco Editor (ESM bundled via webpack, core + JSON)
 - **jq Engine**: jq-wasm (WebAssembly, no native deps)
 - **Database**: PostgreSQL with Prisma ORM
 - **Validation**: Zod schemas

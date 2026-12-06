@@ -15,7 +15,7 @@ export function hasInputSource(
 }
 
 export function formatJqCommand(query: string, options: readonly string[] = []): string {
-    return ['jq', ...options.filter(opt => opt.trim().length > 0), `'${query}'`].join(' ');
+    return ['jq', ...options.filter(opt => opt.trim().length > 0), `'${normalizeLineBreaks(query)}'`].join(' ');
 }
 
 export const generateMessageId = () => Math.random().toString(36).substring(2, 9);

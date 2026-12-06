@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { UpsertSnippet } from '@/lib/prisma';
+import { normalizeLineBreaks } from '@/lib/utils';
 import { ZodError } from 'zod';
 import { Snippet } from '@/schemas';
 import { SnippetCreateResponse, SnippetError } from '@/schemas/api';
@@ -17,7 +18,8 @@ export async function POST(req: Request): Promise<NextResponse<SnippetCreateResp
     try {
         // Parse the request body
         const json = await req.json();
-        const snippet = Snippet.parse(json);
+        const parsed = Snippet.parse(json);
+        const snippet = { ...parsed, query: normalizeLineBreaks(parsed.query) };
 
         // Upsert the snippet and return the slug
         const newSnippet = await UpsertSnippet(snippet);

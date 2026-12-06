@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 export default defineConfig({
     resolve: {
         alias: [
+            { find: /^@\//, replacement: fileURLToPath(new URL('./src/', import.meta.url)) },
             // The browser web worker (src/workers/shared/jq.ts) imports `jq-wasm/jq.wasm`
             // as a webpack-emitted asset URL at runtime. Under vitest (Node) there is no
             // webpack asset pipeline and Node's ESM loader chokes trying to import the

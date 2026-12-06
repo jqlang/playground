@@ -9,7 +9,7 @@ import OptionsSelector from './OptionsSelector';
 import OutputEditor from './OutputEditor';
 import { ThemeProvider } from './ThemeProvider';
 import { Notification, NotificationProps } from './Notification';
-import { currentUnixTimestamp, generateMessageId, hasInputSource, normalizeLineBreaks, prettifyZodError } from '@/lib/utils';
+import { currentUnixTimestamp, formatJqCommand, generateMessageId, hasInputSource, normalizeLineBreaks, prettifyZodError } from '@/lib/utils';
 import { JQWorker } from '@/workers';
 import { useRouter } from 'next/navigation';
 import { HttpMethodType, HttpType, Snippet, SnippetType, OptionsType, Options } from '@/schemas';
@@ -232,7 +232,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     }, [setJson, setQuery, setHttp]);
 
     const onCopyClick = useCallback(() => {
-        navigator.clipboard.writeText(`jq ${options.join(' ')} '${query}'`)
+        navigator.clipboard.writeText(formatJqCommand(query, options))
             .then(() => setNotification({ message: 'Copied command', messageId: generateMessageId(), severity: 'success' }))
             .catch(error => setNotification({ message: error.message, messageId: generateMessageId(), severity: 'error' }));
     }, [query, options]);

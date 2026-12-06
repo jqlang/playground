@@ -14,6 +14,10 @@ export function hasInputSource(
     return !!json || !!http;
 }
 
+export function formatJqCommand(query: string, options: readonly string[] = []): string {
+    return ['jq', ...options.filter(opt => opt.trim().length > 0), `'${query}'`].join(' ');
+}
+
 export const generateMessageId = () => Math.random().toString(36).substring(2, 9);
 
 export function normalizeLineBreaks(text: string | undefined | null) {

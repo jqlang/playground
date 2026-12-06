@@ -10,12 +10,13 @@ import OptionsSelector from './OptionsSelector';
 import OutputEditor from './OutputEditor';
 import { ThemeProvider } from './ThemeProvider';
 import { Notification, NotificationProps } from './Notification';
-import { currentUnixTimestamp, formatJqCommand, generateMessageId, hasInputSource, normalizeLineBreaks, prettifyZodError } from '@/lib/utils';
+import { formatJqCommand, generateMessageId, hasInputSource, normalizeLineBreaks, prettifyZodError } from '@/lib/utils';
 import { JQWorker } from '@/workers';
 import { useRouter } from 'next/navigation';
 import { HttpMethodType, HttpType, Snippet, SnippetType, OptionsType, Options } from '@/schemas';
 import { SnippetCreateResponse, SnippetError } from '@/schemas/api';
 import { ZodError } from 'zod';
+import { captureUndoSnapshot, getUndoRestoreState, hasHttpDraftContent, type WorkspaceSnapshot } from './exampleLoading';
 
 const runTimeout = 30000;
 
@@ -57,13 +58,16 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     const [json, setJson] = useState<string | undefined>(input?.json ?? undefined);
     const [query, setQuery] = useState<string>(input?.query || '');
     const [options, setOptions] = useState<OptionsType>(input?.options || []);
+    const [httpRestoreKey, setHttpRestoreKey] = useState(0);
 
     const [minEditorHeight, setMinEditorHeight] = useState<number>(0);
     const [minQueryEditorHeight, setQueryMinEditorHeight] = useState<number>(0);
     const [notification, setNotification] = useState<NotificationProps | undefined>(initialNotification);
 
     const workerRef = useRef<JQWorker | null>(null);
+    const skippedRunStateRef = useRef<Pick<WorkspaceSnapshot, 'json' | 'http' | 'query' | 'options'> | null>(null);
     const runIdRef = useRef<number | null>(null);
+    const nextRunIdRef = useRef(0);
     const runTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
     const terminateWorker = useCallback(() => {
@@ -133,18 +137,20 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
         if (!hasInputSource(json, http, options) || query === '') return;
 
         setResult('Running...');
-        const runId = currentUnixTimestamp();
+        const runId = ++nextRunIdRef.current;
         runIdRef.current = runId;
 
         runTimeoutRef.current = setTimeout(() => {
             runJQ(runId, json, http, query, options, runTimeout)
                 .then(result => {
                     if (runIdRef.current === result.runId) {
+                        runIdRef.current = null;
                         setResult(result.result);
                     }
                 })
                 .catch(error => {
                     if (runIdRef.current === error.runId) {
+                        runIdRef.current = null;
                         setResult(`Error: ${error.message}`);
                     }
                 });
@@ -152,6 +158,11 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     }, [clearRunTimeout, runJQ]);
 
     useEffect(() => {
+        const skipped = skippedRunStateRef.current;
+        if (skipped && json === skipped.json && http === skipped.http && query === skipped.query && options === skipped.options) {
+            return;
+        }
+        skippedRunStateRef.current = null;
         handleJQRun(json, http, query, options);
     }, [json, http, query, options, handleJQRun]);
 
@@ -161,7 +172,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     }, [setJson, setHttp]);
 
     const handleQueryEditorChange = useCallback((value: string | undefined) => {
-        if (value) setQuery(value);
+        setQuery(value ?? '');
     }, [setQuery]);
 
     const handleOptionsSelectorChange = useCallback((options: string[]) => {
@@ -170,19 +181,13 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     }, [setOptions]);
 
     const handleHttp = useCallback((method: HttpMethodType, url?: string, headers?: string, body?: string) => {
-        if (url === undefined) {
+        const nextHttp: HttpType = { method, url: url || '', headers, body };
+        if (!hasHttpDraftContent(nextHttp)) {
+            setHttp(prev => (prev === undefined ? prev : undefined));
             return;
         }
-
-        const http: HttpType = {
-            method,
-            url: url || '',
-            headers,
-            body,
-        };
-
-        setHttp(http);
-        setJson(undefined);
+        setHttp(prev => (prev && prev.method === nextHttp.method && prev.url === nextHttp.url && prev.headers === nextHttp.headers && prev.body === nextHttp.body ? prev : nextHttp));
+        setJson(prev => (prev === undefined ? prev : undefined));
     }, [setHttp, setJson]);
 
     const handleShare = useCallback(async () => {
@@ -226,11 +231,47 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
         }
     }, [json, http, query, options, router]);
 
-    const onExampleClick = useCallback((json: string, query: string) => {
-        setJson(json);
-        setQuery(query);
+    const onExampleClick = useCallback((exampleJson: string, exampleQuery: string) => {
+        const isRunning = runIdRef.current !== null;
+        let snapshot = captureUndoSnapshot({ json, http, query, options, result }, { json: exampleJson, query: exampleQuery });
+        setJson(exampleJson);
+        setQuery(exampleQuery);
         setHttp(undefined);
-    }, [setJson, setQuery, setHttp]);
+        setOptions([]);
+
+        if (!snapshot) {
+            setNotification(prev => (prev?.actionLabel === 'Undo' ? undefined : prev));
+            return;
+        }
+
+        let undone = false;
+        const messageId = generateMessageId();
+        setNotification({
+            message: 'Loaded example',
+            messageId,
+            severity: 'info',
+            actionLabel: 'Undo',
+            autoHideDuration: 10000,
+            onAction: () => {
+                if (undone || !snapshot) return;
+                undone = true;
+                const restored = getUndoRestoreState(snapshot, isRunning);
+                clearRunTimeout();
+                terminateWorker();
+                skippedRunStateRef.current = restored.shouldRun ? null : restored;
+                setResult(restored.result);
+                setJson(restored.json);
+                setHttp(restored.http);
+                setQuery(restored.query);
+                setOptions(restored.options);
+                if (restored.http) setHttpRestoreKey(key => key + 1);
+            },
+            onDismiss: () => {
+                snapshot = null;
+                setNotification(prev => (prev?.messageId === messageId ? undefined : prev));
+            },
+        });
+    }, [json, http, query, options, result, clearRunTimeout, terminateWorker]);
 
     const onCopyClick = useCallback(() => {
         navigator.clipboard.writeText(formatJqCommand(query, options))
@@ -260,7 +301,7 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                         </Box>
                     </Box>
                     <Box sx={getPlaygroundAreaSx('json', minEditorHeight)}>
-                        <JSONEditor json={json} http={http} handleJSONChange={handleJSONEditorChange} handleHTTPChange={handleHttp} />
+                        <JSONEditor json={json} http={http} httpRestoreKey={httpRestoreKey} handleJSONChange={handleJSONEditorChange} handleHTTPChange={handleHttp} />
                     </Box>
                     <Box sx={getPlaygroundAreaSx('output', minEditorHeight)}>
                         <OutputEditor result={result} />
@@ -278,7 +319,15 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                         &nbsp;on GitHub.
                     </Typography>
                 </Box>
-                <Notification message={notification?.message} messageId={notification?.messageId} severity={notification?.severity} />
+                <Notification
+                    message={notification?.message}
+                    messageId={notification?.messageId}
+                    severity={notification?.severity}
+                    actionLabel={notification?.actionLabel}
+                    onAction={notification?.onAction}
+                    onDismiss={notification?.onDismiss}
+                    autoHideDuration={notification?.autoHideDuration}
+                />
             </Container>
         </Box>
     );

@@ -29,6 +29,7 @@ const OutputEditor: React.FC<OutputEditorProps> = ({ output }) => {
                                 borderTop: 2, borderColor: accentColor,
                                 bgcolor: alpha(accentColor, theme.palette.mode === 'dark' ? 0.14 : 0.08),
                                 px: 1.5, py: 1, boxSizing: 'border-box',
+                                '@media (max-height: 400px)': { py: 0.25 },
                             }}>
                                 <Box component="pre" sx={{
                                     m: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word',

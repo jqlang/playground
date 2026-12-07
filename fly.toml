@@ -12,27 +12,22 @@ dockerfile = "Dockerfile"
 build-target = "fly"
 
 [deploy]
-strategy = "bluegreen"
+strategy = "rolling"
 release_command = 'node node_modules/prisma/build/index.js migrate deploy'
 
-[env]
-# Keep public HTTP available through connector failures during overlap.
-# Remove this policy when the later private-ingress change removes http_service.
-TUNNEL_FAILURE_POLICY = "public-overlap"
-
-[http_service]
-internal_port = 3000
-force_https = true
-auto_start_machines = true
-auto_stop_machines = "off"
-min_machines_running = 2
+# No Fly Proxy service: both existing regional replicas stay running.
+[[restart]]
+policy = "always"
 processes = ['app']
 
 [[vm]]
 size = 'shared-cpu-1x'
 memory = 512
 
-[[http_service.checks]]
+[checks.app]
+type = "http"
+port = 3000
+processes = ['app']
 grace_period = "5s"
 interval = "30s"
 timeout = "5s"

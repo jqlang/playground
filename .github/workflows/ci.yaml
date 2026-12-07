@@ -21,5 +21,7 @@ jobs:
         run: npm run lint
       - name: Run tests
         run: npm test
+      - name: Test private release
+        run: python3 scripts/test-fly-release.py
       - name: Build project
         run: npm run build

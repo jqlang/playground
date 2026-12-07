@@ -1,5 +1,6 @@
 app = 'jqplay-next'
 primary_region = 'iad'
+kill_timeout = '60s'
 
 # OOM cushion for the 512MB machine: lets the kernel page out cold memory under
 # a transient spike (e.g. concurrent server-side jq) instead of OOM-killing the
@@ -8,9 +9,16 @@ swap_size_mb = 512
 
 [build]
 dockerfile = "Dockerfile"
+build-target = "fly"
 
 [deploy]
+strategy = "bluegreen"
 release_command = 'node node_modules/prisma/build/index.js migrate deploy'
+
+[env]
+# Keep public HTTP available through connector failures during overlap.
+# Remove this policy when the later private-ingress change removes http_service.
+TUNNEL_FAILURE_POLICY = "public-overlap"
 
 [http_service]
 internal_port = 3000

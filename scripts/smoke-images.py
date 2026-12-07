@@ -32,7 +32,7 @@ def container(image, *args, check=True):
     return run('docker', 'run', '--rm', '--network=none', image, *args, check=check)
 
 
-def verify(image, fly=False):
+def verify(image, fly=False, overlap=False):
     version = container(image, 'node', 'node_modules/prisma/build/index.js', '--version').stdout
     assert 'prisma' in version and '[supervisor]' not in version, version
     if fly:
@@ -49,7 +49,7 @@ def verify(image, fly=False):
     # The real Fly CMD gets an intentionally invalid fixture token and no network.
     # The default CMD keeps its original environment and an internal-only network.
     name = f'{PREFIX}-health'
-    policy = tomllib.loads((ROOT / 'fly.toml').read_text()).get('env', {}).get('TUNNEL_FAILURE_POLICY', '')
+    policy = 'public-overlap' if overlap else tomllib.loads((ROOT / 'fly.toml').read_text()).get('env', {}).get('TUNNEL_FAILURE_POLICY', '')
     environment = ['--env', 'TUNNEL_TOKEN', '--env', 'TUNNEL_FAILURE_POLICY'] if fly else []
     run('docker', 'run', '-d', '--name', name, '--network', 'none' if fly else PREFIX,
         *environment, image, env={**os.environ, 'TUNNEL_TOKEN': 'offline-invalid-fixture-token', 'TUNNEL_FAILURE_POLICY': policy})
@@ -68,8 +68,8 @@ def verify(image, fly=False):
             time.sleep(1)
         else:
             raise AssertionError(run('docker', 'logs', name).stdout + result.stdout)
-        if fly:
-            # Exercise the deployed overlap policy past the real connector's
+        if fly and overlap:
+            # Explicitly retain compatibility coverage of the overlap policy past the real connector's
             # five failed starts; public health and shutdown must survive it.
             for _ in range(60):
                 logs = run('docker', 'logs', name).stdout
@@ -82,6 +82,19 @@ def verify(image, fly=False):
             run('docker', 'exec', name, 'node', '--input-type=module', '-e', probe)
             run('docker', 'stop', '--time', '60', name)
             assert run('docker', 'inspect', '--format', '{{.State.ExitCode}}', name).stdout.strip() == '0'
+        elif fly:
+            # Current private config must fail closed after bounded connector
+            # restarts. An offline fixture can never connect to a real tunnel.
+            for _ in range(90):
+                if run('docker', 'inspect', '--format', '{{.State.Running}}', name).stdout.strip() == 'false':
+                    break
+                time.sleep(1)
+            else:
+                raise AssertionError('Private replica did not exit after connector failure')
+            logs = run('docker', 'logs', name).stdout
+            assert 'Connector repeatedly exited; restarting replica' in logs, logs
+            assert run('docker', 'inspect', '--format', '{{.State.ExitCode}}', name).stdout.strip() == '1'
+            assert 'offline-invalid-fixture-token' not in logs, logs
     finally:
         run('docker', 'rm', '-f', name, check=False)
     print(f'Passed {"Fly IPv4/IPv6, CA, binary, credentials and Prisma" if fly else "default environment health and Prisma"}: {image}', flush=True)
@@ -137,6 +150,7 @@ CMD ["node", "server.js"]
                 log = build(context, default, '--build-arg', f"NODE_VERSION={(ROOT / '.node-version').read_text().strip()}")
                 assert 'cloudflare/cloudflared' not in log, 'Default build resolved the provider-only stage'
                 build(context, fly, '--target', 'fly', '--build-arg', f"NODE_VERSION={(ROOT / '.node-version').read_text().strip()}")
+                verify(fly, fly=True, overlap=True)
                 verify(fly, fly=True)
             verify(default)
 
@@ -155,6 +169,7 @@ CMD ["node", "server.js"]
             build(minimal, wrapped, '--target', 'fly', '--build-arg', f'FLY_RUNTIME_IMAGE={base}',
                   '--build-arg', 'NODE_VERSION=source-build-must-be-skipped')
             assert fingerprint(base) == fingerprint(wrapped), 'Wrapping changed the supplied runtime'
+            verify(wrapped, fly=True, overlap=True)
             verify(wrapped, fly=True)
             print('Passed override preservation and source-build exclusion', flush=True)
         finally:

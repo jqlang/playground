@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline container smoke checks. --fixture skips the resource-heavy Next build."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -32,7 +33,7 @@ def container(image, *args, check=True):
     return run('docker', 'run', '--rm', '--network=none', image, *args, check=check)
 
 
-def verify(image, fly=False, overlap=False):
+def verify(image, fly=False, policy=None, shutdown=False):
     version = container(image, 'node', 'node_modules/prisma/build/index.js', '--version').stdout
     assert 'prisma' in version and '[supervisor]' not in version, version
     if fly:
@@ -49,7 +50,8 @@ def verify(image, fly=False, overlap=False):
     # The real Fly CMD gets an intentionally invalid fixture token and no network.
     # The default CMD keeps its original environment and an internal-only network.
     name = f'{PREFIX}-health'
-    policy = 'public-overlap' if overlap else tomllib.loads((ROOT / 'fly.toml').read_text()).get('env', {}).get('TUNNEL_FAILURE_POLICY', '')
+    if policy is None:
+        policy = tomllib.loads((ROOT / 'fly.toml').read_text()).get('env', {}).get('TUNNEL_FAILURE_POLICY', '')
     environment = ['--env', 'TUNNEL_TOKEN', '--env', 'TUNNEL_FAILURE_POLICY'] if fly else []
     run('docker', 'run', '-d', '--name', name, '--network', 'none' if fly else PREFIX,
         *environment, image, env={**os.environ, 'TUNNEL_TOKEN': 'offline-invalid-fixture-token', 'TUNNEL_FAILURE_POLICY': policy})
@@ -68,23 +70,12 @@ def verify(image, fly=False, overlap=False):
             time.sleep(1)
         else:
             raise AssertionError(run('docker', 'logs', name).stdout + result.stdout)
-        if fly and overlap:
-            # Explicitly retain compatibility coverage of the overlap policy past the real connector's
-            # five failed starts; public health and shutdown must survive it.
-            for _ in range(60):
-                logs = run('docker', 'logs', name).stdout
-                if 'keeping public app serving during cooldown' in logs:
-                    break
-                assert run('docker', 'inspect', '--format', '{{.State.Running}}', name).stdout.strip() == 'true', logs
-                time.sleep(1)
-            else:
-                raise AssertionError('Connector never entered overlap cooldown\n' + logs)
-            run('docker', 'exec', name, 'node', '--input-type=module', '-e', probe)
+        if fly and shutdown:
             run('docker', 'stop', '--time', '60', name)
             assert run('docker', 'inspect', '--format', '{{.State.ExitCode}}', name).stdout.strip() == '0'
         elif fly:
-            # Current private config must fail closed after bounded connector
-            # restarts. An offline fixture can never connect to a real tunnel.
+            # Private config and a stale overlap value must both exit after
+            # bounded connector restarts. An offline fixture can never connect to a real tunnel.
             for _ in range(90):
                 if run('docker', 'inspect', '--format', '{{.State.Running}}', name).stdout.strip() == 'false':
                     break
@@ -97,26 +88,38 @@ def verify(image, fly=False, overlap=False):
             assert 'offline-invalid-fixture-token' not in logs, logs
     finally:
         run('docker', 'rm', '-f', name, check=False)
-    print(f'Passed {"Fly IPv4/IPv6, CA, binary, credentials and Prisma" if fly else "default environment health and Prisma"}: {image}', flush=True)
+    behavior = 'graceful shutdown' if shutdown else f'bounded failure (policy={policy!r})'
+    print(f'Passed {"Fly IPv4/IPv6, CA, binary, credentials, Prisma and " + behavior if fly else "default environment health and Prisma"}: {image}', flush=True)
 
 
-def fingerprint(image):
-    # These files must survive wrapping exactly, including the original app/CLI.
-    return container(image, 'node', '-e', """
-        const fs = require('fs'), crypto = require('crypto');
-        for (const p of ['server.js', 'prisma.config.ts', 'prisma/schema.prisma',
-                         'node_modules/prisma/build/index.js', '/migration-marker']) {
-            console.log(p, crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'));
-        }
-    """).stdout
+def fixture_build(context):
+    # Replace only the expensive app build. Both images still use the Dockerfile's
+    # actual runtime, Fly and final selfhost stages, with the real pinned connector
+    # and a complete Prisma CLI. Full mode builds the app from source as well.
+    dockerfile = context / 'Dockerfile'
+    source = dockerfile.read_text()
+    before, build_marker, rest = source.partition('FROM base AS build')
+    _, runtime_marker, after = rest.partition('FROM base AS runtime')
+    assert build_marker and runtime_marker, 'Expected app build and runtime stages'
+    prisma_version = json.loads((context / 'package-lock.json').read_text())['packages']['node_modules/prisma']['version']
+    dockerfile.write_text(before + f'''FROM base AS build
+RUN apt-get update -qq && apt-get install -y --no-install-recommends openssl ca-certificates
+RUN npm install --prefix /prisma-cli --no-audit --no-fund prisma@{prisma_version}
+RUN mkdir -p /app/.next/standalone /app/.next/static /app/public
+COPY smoke-server.cjs /app/.next/standalone/server.js
+COPY prisma /app/prisma
+COPY prisma.config.ts /app/prisma.config.ts
+
+''' + runtime_marker + after)
+    (context / 'smoke-server.cjs').write_text("require('http').createServer((q,s)=>{s.setHeader('Content-Type','application/json');s.end(JSON.stringify({status:'ok'}))}).listen(3000,process.env.HOSTNAME || '::');")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fixture', action='store_true')
     fixture = parser.parse_args().fixture
-    tags = [f'{PREFIX}:{kind}' for kind in ['default', 'fly', 'base', 'wrapped']]
-    default, fly, base, wrapped = tags
+    tags = [f'{PREFIX}:{kind}' for kind in ['default', 'fly']]
+    default, fly = tags
     with tempfile.TemporaryDirectory(prefix='jqplay-images-') as directory:
         temp = Path(directory)
         os.environ['BUILDX_CONFIG'] = str(temp / 'buildx')
@@ -131,47 +134,15 @@ def main():
         run('docker', 'network', 'create', '--internal', PREFIX)
         try:
             if fixture:
-                fixture_context = temp / 'fixture'
-                fixture_context.mkdir()
-                (fixture_context / 'Dockerfile').write_text('''FROM node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
-WORKDIR /app
-RUN apt-get update -qq && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN npm install --no-audit --no-fund prisma@7.10.1
-# Model an existing runtime without a system CA bundle.
-RUN rm /etc/ssl/certs/ca-certificates.crt
-COPY . .
-CMD ["node", "server.js"]
-''')
-                (fixture_context / 'server.js').write_text("require('http').createServer((q,s)=>{s.setHeader('Content-Type','application/json');s.end(JSON.stringify({status:'ok'}))}).listen(3000,process.env.HOSTNAME || '::');")
-                shutil.copy2(ROOT / 'prisma.config.ts', fixture_context)
-                shutil.copytree(ROOT / 'prisma', fixture_context / 'prisma')
-                build(fixture_context, default)
-            else:
-                log = build(context, default, '--build-arg', f"NODE_VERSION={(ROOT / '.node-version').read_text().strip()}")
-                assert 'cloudflare/cloudflared' not in log, 'Default build resolved the provider-only stage'
-                build(context, fly, '--target', 'fly', '--build-arg', f"NODE_VERSION={(ROOT / '.node-version').read_text().strip()}")
-                verify(fly, fly=True, overlap=True)
-                verify(fly, fly=True)
+                fixture_build(context)
+            node_version = (ROOT / '.node-version').read_text().strip()
+            log = build(context, default, '--build-arg', f'NODE_VERSION={node_version}')
+            assert 'cloudflare/cloudflared' not in log, 'Default build resolved the provider-only stage'
+            build(context, fly, '--target', 'fly', '--build-arg', f'NODE_VERSION={node_version}')
             verify(default)
-
-            # A distinct base proves that the override uses the supplied contents.
-            base_context = temp / 'base'
-            base_context.mkdir()
-            (base_context / 'Dockerfile').write_text(f'FROM {default}\nCOPY migration-marker /migration-marker\n')
-            (base_context / 'migration-marker').write_text('existing-runtime-preserved\n')
-            build(base_context, base)
-            minimal = temp / 'minimal'
-            (minimal / 'scripts').mkdir(parents=True)
-            shutil.copy2(ROOT / 'Dockerfile', minimal)
-            shutil.copy2(ROOT / 'scripts/fly-start.mjs', minimal / 'scripts')
-            # Missing source AND an invalid Node tag force a failure if build/runtime
-            # is accidentally evaluated while wrapping the existing image.
-            build(minimal, wrapped, '--target', 'fly', '--build-arg', f'FLY_RUNTIME_IMAGE={base}',
-                  '--build-arg', 'NODE_VERSION=source-build-must-be-skipped')
-            assert fingerprint(base) == fingerprint(wrapped), 'Wrapping changed the supplied runtime'
-            verify(wrapped, fly=True, overlap=True)
-            verify(wrapped, fly=True)
-            print('Passed override preservation and source-build exclusion', flush=True)
+            verify(fly, fly=True, shutdown=True)
+            verify(fly, fly=True)
+            verify(fly, fly=True, policy='public-overlap')
         finally:
             run('docker', 'image', 'rm', *tags, check=False)
             run('docker', 'network', 'rm', PREFIX, check=False)

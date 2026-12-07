@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v7
       # Sequential builds share Docker's source layers. No secrets, tunnel
       # connections, remote registry pushes or deploys are needed by these checks.
-      - name: Build and smoke-test default, Fly and migration images
+      - name: Build and smoke-test default and private Fly images
         run: python3 scripts/smoke-images.py
       - name: Verify attested release digest against a disposable local registry
         run: python3 scripts/smoke-release-image.py

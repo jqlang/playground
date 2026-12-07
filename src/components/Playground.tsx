@@ -18,6 +18,17 @@ import { SnippetCreateResponse, SnippetError } from '@/schemas/api';
 import { ZodError } from 'zod';
 import { captureUndoSnapshot, getUndoRestoreState, hasHttpDraftContent, type WorkspaceSnapshot } from './exampleLoading';
 
+import {
+    clearNotificationForMessage,
+    clearUndoRecordForMessage,
+    consumeUndoRecord,
+    getNotificationStorage,
+    hasHttpChanged,
+    readPersistNotificationsPreference,
+    writePersistNotificationsPreference,
+    type UndoRecord,
+} from './notificationState';
+
 import { EMPTY_OUTPUT, RUNNING_OUTPUT, fromClientError, fromJqExecutionResult, type PlaygroundOutput } from './outputState';
 import type { JqExecutionResult } from '@/workers/shared/jq';
 
@@ -66,6 +77,40 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     const [minEditorHeight, setMinEditorHeight] = useState<number>(0);
     const [minQueryEditorHeight, setQueryMinEditorHeight] = useState<number>(0);
     const [notification, setNotification] = useState<NotificationProps | undefined>(initialNotification);
+
+    const [persistNotifications, setPersistNotifications] = useState<boolean>(false);
+    const undoRecordRef = useRef<UndoRecord<WorkspaceSnapshot> | null>(null);
+    const httpRef = useRef<HttpType | undefined>(http);
+
+    useEffect(() => {
+        setPersistNotifications(readPersistNotificationsPreference(getNotificationStorage(window)));
+    }, []);
+
+    useEffect(() => {
+        httpRef.current = http;
+    }, [http]);
+
+    const handlePersistNotificationsChange = useCallback((persist: boolean) => {
+        setPersistNotifications(persist);
+        writePersistNotificationsPreference(persist, getNotificationStorage(window));
+    }, []);
+
+    const showNotification = useCallback((next: NotificationProps, undoRecord: UndoRecord<WorkspaceSnapshot> | null = null) => {
+        undoRecordRef.current = undoRecord;
+        setNotification(next);
+    }, []);
+
+    const handleDismissNotification = useCallback((dismissedMessageId: string) => {
+        undoRecordRef.current = clearUndoRecordForMessage(undoRecordRef.current, dismissedMessageId);
+        setNotification(prev => clearNotificationForMessage(prev, dismissedMessageId));
+    }, []);
+
+    const dismissExampleNotification = useCallback(() => {
+        const activeUndoId = undoRecordRef.current?.messageId;
+        if (!activeUndoId) return;
+        undoRecordRef.current = null;
+        setNotification(prev => clearNotificationForMessage(prev, activeUndoId));
+    }, []);
 
     const workerRef = useRef<JQWorker | null>(null);
     const skippedRunStateRef = useRef<Pick<WorkspaceSnapshot, 'json' | 'http' | 'query' | 'options'> | null>(null);
@@ -171,32 +216,40 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
     }, [json, http, query, options, handleJQRun]);
 
     const handleJSONEditorChange = useCallback((value: string | undefined) => {
+        dismissExampleNotification();
         setJson(value);
+        httpRef.current = undefined;
         setHttp(undefined);
-    }, [setJson, setHttp]);
+    }, [dismissExampleNotification]);
 
     const handleQueryEditorChange = useCallback((value: string | undefined) => {
+        dismissExampleNotification();
         setQuery(value ?? '');
-    }, [setQuery]);
+    }, [dismissExampleNotification]);
 
     const handleOptionsSelectorChange = useCallback((options: string[]) => {
+        dismissExampleNotification();
         const opts = Options.parse(options);
         setOptions(opts);
-    }, [setOptions]);
+    }, [dismissExampleNotification]);
 
     const handleHttp = useCallback((method: HttpMethodType, url?: string, headers?: string, body?: string) => {
         const nextHttp: HttpType = { method, url: url || '', headers, body };
         if (!hasHttpDraftContent(nextHttp)) {
+            httpRef.current = undefined;
             setHttp(prev => (prev === undefined ? prev : undefined));
             return;
         }
-        setHttp(prev => (prev && prev.method === nextHttp.method && prev.url === nextHttp.url && prev.headers === nextHttp.headers && prev.body === nextHttp.body ? prev : nextHttp));
+        if (!hasHttpChanged(httpRef.current, nextHttp)) return;
+        dismissExampleNotification();
+        httpRef.current = nextHttp;
+        setHttp(nextHttp);
         setJson(prev => (prev === undefined ? prev : undefined));
-    }, [setHttp, setJson]);
+    }, [dismissExampleNotification]);
 
     const handleShare = useCallback(async () => {
         if (!hasInputSource(json, http, options) || !query) {
-            setNotification({
+            showNotification({
                 message: 'Please provide a Query, and either JSON/HTTP data or the -n (null input) flag.',
                 messageId: generateMessageId(),
                 severity: 'error',
@@ -227,65 +280,69 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                 throw new Error('Unexpected response: Missing slug');
             }
         } catch (error: any) {
-            setNotification({
+            showNotification({
                 message: error.message || 'An unexpected error occurred.',
                 messageId: generateMessageId(),
                 severity: 'error',
             });
         }
-    }, [json, http, query, options, router]);
+    }, [json, http, query, options, router, showNotification]);
 
     const onExampleClick = useCallback((exampleJson: string, exampleQuery: string) => {
         const isRunning = runIdRef.current !== null;
-        let snapshot = captureUndoSnapshot({ json, http, query, options, output }, { json: exampleJson, query: exampleQuery });
+        const snapshot = captureUndoSnapshot({ json, http, query, options, output }, { json: exampleJson, query: exampleQuery });
         setJson(exampleJson);
         setQuery(exampleQuery);
+        httpRef.current = undefined;
         setHttp(undefined);
         setOptions([]);
 
         if (!snapshot) {
-            setNotification(prev => (prev?.actionLabel === 'Undo' ? undefined : prev));
+            dismissExampleNotification();
             return;
         }
 
-        let undone = false;
         const messageId = generateMessageId();
-        setNotification({
+        showNotification({
             message: 'Loaded example',
             messageId,
             severity: 'info',
             actionLabel: 'Undo',
-            autoHideDuration: 10000,
             onAction: () => {
-                if (undone || !snapshot) return;
-                undone = true;
-                const restored = getUndoRestoreState(snapshot, isRunning);
+                const { consumed, next } = consumeUndoRecord(undoRecordRef.current, messageId);
+                undoRecordRef.current = next;
+                if (!consumed) return;
+                const restored = getUndoRestoreState(consumed.snapshot, consumed.isRunning);
                 clearRunTimeout();
                 terminateWorker();
                 skippedRunStateRef.current = restored.shouldRun ? null : restored;
                 setOutput(restored.output);
                 setJson(restored.json);
+                httpRef.current = restored.http;
                 setHttp(restored.http);
                 setQuery(restored.query);
                 setOptions(restored.options);
                 if (restored.http) setHttpRestoreKey(key => key + 1);
             },
-            onDismiss: () => {
-                snapshot = null;
-                setNotification(prev => (prev?.messageId === messageId ? undefined : prev));
-            },
-        });
-    }, [json, http, query, options, output, clearRunTimeout, terminateWorker]);
+        }, { messageId, snapshot, isRunning });
+    }, [json, http, query, options, output, clearRunTimeout, terminateWorker, dismissExampleNotification, showNotification]);
 
     const onCopyClick = useCallback(() => {
         navigator.clipboard.writeText(formatJqCommand(query, options))
-            .then(() => setNotification({ message: 'Copied command', messageId: generateMessageId(), severity: 'success' }))
-            .catch(error => setNotification({ message: error.message, messageId: generateMessageId(), severity: 'error' }));
-    }, [query, options]);
+            .then(() => showNotification({ message: 'Copied command', messageId: generateMessageId(), severity: 'success' }))
+            .catch(error => showNotification({ message: error.message, messageId: generateMessageId(), severity: 'error' }));
+    }, [query, options, showNotification]);
 
     return (
         <Box sx={{ display: 'flex', flexDirection: 'column', bgcolor: 'background.default', color: 'text.primary' }}>
-            <Header onShare={handleShare} onExampleClick={onExampleClick} onCopyClick={onCopyClick} enableCopyButton={!!query.length} />
+            <Header
+                onShare={handleShare}
+                onExampleClick={onExampleClick}
+                onCopyClick={onCopyClick}
+                enableCopyButton={!!query.length}
+                persistNotifications={persistNotifications}
+                onPersistNotificationsChange={handlePersistNotificationsChange}
+            />
             <Container
                 sx={{
                     flexGrow: 1,
@@ -329,8 +386,8 @@ function PlaygroundElement({ input, initialNotification }: PlaygroundProps) {
                     severity={notification?.severity}
                     actionLabel={notification?.actionLabel}
                     onAction={notification?.onAction}
-                    onDismiss={notification?.onDismiss}
-                    autoHideDuration={notification?.autoHideDuration}
+                    onDismiss={handleDismissNotification}
+                    autoHideDuration={persistNotifications ? null : notification?.autoHideDuration}
                 />
             </Container>
         </Box>

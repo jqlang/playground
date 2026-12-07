@@ -99,8 +99,8 @@ def current_image(replicas):
     return images.pop()
 
 
-def require_private(machine):
-    if (machine['state'] != 'started' or machine['config'].get('services')
+def require_private(machine, states=('started',)):
+    if (machine['state'] not in states or machine['config'].get('services')
             or machine['config'].get('env', {}).get('TUNNEL_FAILURE_POLICY')):
         raise RuntimeError(f'Machine {machine["id"]} is not running private configuration; rollout stopped')
 
@@ -137,6 +137,23 @@ def release(image, withdraw_one=False):
         if index:
             args.append('--skip-release-command')
         fly(*args, timeout=900)
+        # A retry's stopped/suspended target stays stopped after fly deploy.
+        # Start only its verified new configuration, never a failed first deploy.
+        if expected[id]['state'] in ('stopped', 'suspended'):
+            deployed = inventory()
+            unchanged(expected, deployed, updating=id)
+            if deployed[id]['state'] in ('stopped', 'suspended'):
+                wait_ready(sibling)
+                checked = inventory()
+                unchanged(deployed, checked)
+                machine = checked[id]
+                require_private(machine, states=('stopped', 'suspended'))
+                # The image resolver may attach a tag to the same digest.
+                configured = re.sub(r'^(registry\.fly\.io/jqplay-next):[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}@',
+                                    r'\1@', machine['config'].get('image', ''))
+                if machine_image(machine) != image or configured != image:
+                    raise RuntimeError(f'Machine {id} has the wrong image; rollout stopped')
+                fly('machine', 'start', id)
         wait_ready(id)
         actual = inventory()
         unchanged(expected, actual, updating=id)

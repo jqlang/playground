@@ -1,5 +1,6 @@
 """Offline release contract tests; Fly CLI is the external boundary."""
 import importlib.util
+from copy import deepcopy
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
@@ -32,17 +33,35 @@ class FakeFly:
         self.concurrent = False
         self.private = True
         self.wrong_image = False
+        self.start_error = False
+        self.start_stays_stopped = False
+        self.after_deploy = lambda target: None
+        self.list_changes = {}
+        self.list_calls = 0
 
     def run(self, args, **kwargs):
         command = args[1:]
         self.events.append(command)
         if command[:2] == ['machine', 'list']:
+            self.list_calls += 1
+            if self.list_calls in self.list_changes:
+                self.list_changes[self.list_calls](self.machines)
             output = json.dumps(self.machines)
         elif command[:2] == ['machine', 'exec']:
             id = command[2]
+            target = next(m for m in self.machines if m['id'] == id)
+            if target['state'] != 'started':
+                raise subprocess.CalledProcessError(1, args, output='Machine is not started')
             failures = self.failures.get(id, [])
             result = failures.pop(0) if failures else {'exit_code': 0, 'stdout': 'jqplay-ready\n', 'stderr': ''}
             output = json.dumps(result)
+        elif command[:2] == ['machine', 'start']:
+            if self.start_error:
+                raise subprocess.CalledProcessError(1, args, output='opaque CLI output')
+            target = next(m for m in self.machines if m['id'] == command[2])
+            if not self.start_stays_stopped:
+                target['state'] = 'started'
+            output = ''
         elif command[0] == 'deploy':
             id = command[command.index('--only-machines') + 1]
             if self.deploy_error:
@@ -51,10 +70,13 @@ class FakeFly:
             target['instance_id'] += '-new'
             target['config']['services'] = [] if self.private else [{'ports': [{'port': 443}]}]
             target['config']['env'] = {}
+            # Fly's shouldSkipLaunch preserves a stopped/suspended target.
+            target['config']['image'] = command[command.index('--image') + 1]
             if not self.wrong_image:
                 target['image_ref']['digest'] = command[command.index('--image') + 1].split('@')[1]
             if self.concurrent:
                 self.machines[1]['instance_id'] += '-concurrent'
+            self.after_deploy(target)
             output = ''
         else:
             raise AssertionError(command)
@@ -63,6 +85,10 @@ class FakeFly:
     @property
     def deployed(self):
         return [e[e.index('--only-machines') + 1] for e in self.events if e[0] == 'deploy']
+
+    @property
+    def started(self):
+        return [e[2] for e in self.events if e[:2] == ['machine', 'start']]
 
 
 class ReleaseTest(unittest.TestCase):
@@ -97,6 +123,7 @@ class ReleaseTest(unittest.TestCase):
     def test_updates_only_two_app_replicas_after_sibling_and_target_readiness(self):
         self.rollout()
         self.assertEqual(self.fly.deployed, ['aaa', 'bbb'])
+        self.assertEqual(self.fly.started, [])
         deploys = [e for e in self.fly.events if e[0] == 'deploy']
         for command in deploys:
             self.assertIn('--no-public-ips', command)
@@ -236,6 +263,158 @@ class ReleaseTest(unittest.TestCase):
         self.release.release(None, withdraw_one=True)
         self.assertEqual(self.fly.deployed, ['aaa', 'aaa'])
         self.assertTrue(self.fly.machines[1]['config']['services'])
+
+    def prepare_stopped_withdrawal(self, state='stopped'):
+        self.fly.__init__()
+        self.fly.machines[0]['config']['services'] = [{'ports': [{'port': 443}]}]
+        self.fly.machines[1]['state'] = state
+        return deepcopy(self.fly.machines[0])
+
+    def test_stopped_or_suspended_retry_starts_updated_target_before_continuing_release(self):
+        for state in ['stopped', 'suspended']:
+            with self.subTest(state=state):
+                self.fly.__init__()
+                self.fly.machines[1]['state'] = state
+                self.rollout()
+                self.assertEqual(self.fly.deployed, ['bbb', 'aaa'])
+                self.assertEqual(self.fly.started, ['bbb'])
+                self.assertTrue(all(m['state'] == 'started' for m in self.fly.machines[:2]))
+                self.assertTrue(all(m['image_ref']['digest'] == 'sha256:' + 'b' * 64
+                                    for m in self.fly.machines[:2]))
+
+    def test_stopped_withdrawal_retry_recovers_only_target_after_fresh_sibling_gate(self):
+        for state in ['stopped', 'suspended']:
+            with self.subTest(state=state):
+                sibling = self.prepare_stopped_withdrawal(state)
+                self.release.release(None, withdraw_one=True)
+                self.assertEqual(self.fly.deployed, ['bbb'])
+                self.assertEqual(self.fly.started, ['bbb'])
+                self.assertEqual(self.fly.machines[0], sibling)
+                self.assertEqual(self.fly.machines[1]['state'], 'started')
+                self.assertFalse(self.fly.machines[1]['config']['services'])
+                deploy = next(i for i, e in enumerate(self.fly.events) if e[0] == 'deploy')
+                start = self.fly.events.index(['machine', 'start', 'bbb', '--app', 'jqplay-next'])
+                self.assertLess(deploy, start)
+                self.assertIn(['machine', 'list', '--json', '--app', 'jqplay-next'],
+                              self.fly.events[deploy + 1:start])
+                self.assertTrue(any(e[:3] == ['machine', 'exec', 'aaa']
+                                    for e in self.fly.events[deploy + 1:start]))
+
+    def test_stopped_recovery_never_starts_after_deploy_failure(self):
+        sibling = self.prepare_stopped_withdrawal()
+        self.fly.deploy_error = True
+        with self.assertRaises(RuntimeError):
+            self.release.release(None, withdraw_one=True)
+        self.assertEqual(self.fly.deployed, ['bbb'])
+        self.assertEqual(self.fly.started, [])
+        self.assertEqual(self.fly.machines[0], sibling)
+
+    def test_stopped_recovery_rejects_wrong_config_or_image_before_start(self):
+        changes = [
+            lambda m: m['config'].update(services=[{'ports': [{'port': 443}]}]),
+            lambda m: m['config'].update(env={'TUNNEL_FAILURE_POLICY': 'public-overlap'}),
+            lambda m: m['config'].update(image='registry.fly.io/jqplay-next@sha256:' + 'b' * 64),
+            lambda m: m['image_ref'].update(digest='sha256:' + 'b' * 64),
+        ]
+        for change in changes:
+            with self.subTest(change=changes.index(change)):
+                sibling = self.prepare_stopped_withdrawal()
+                self.fly.after_deploy = change
+                with self.assertRaisesRegex(RuntimeError, 'private|image'):
+                    self.release.release(None, withdraw_one=True)
+                self.assertEqual(self.fly.deployed, ['bbb'])
+                self.assertEqual(self.fly.started, [])
+                self.assertEqual(self.fly.machines[0], sibling)
+
+    def test_stopped_recovery_accepts_same_digest_with_resolved_image_tag(self):
+        sibling = self.prepare_stopped_withdrawal()
+        self.fly.after_deploy = lambda m: m['config'].update(
+            image='registry.fly.io/jqplay-next:deployment-123@sha256:' + 'a' * 64)
+        self.release.release(None, withdraw_one=True)
+        self.assertEqual(self.fly.deployed, ['bbb'])
+        self.assertEqual(self.fly.started, ['bbb'])
+        self.assertEqual(self.fly.machines[0], sibling)
+
+    def test_stopped_recovery_rejects_ambiguous_or_wrong_configured_reference(self):
+        for image in [
+            'registry.fly.io/jqplay-next:latest',
+            'registry.fly.io/jqplay-next:deployment-123@sha256:' + 'b' * 64,
+            'registry.fly.io/other:deployment-123@sha256:' + 'a' * 64,
+            'evil.example/jqplay-next:deployment-123@sha256:' + 'a' * 64,
+            'registry.fly.io/jqplay-next:bad@tag@sha256:' + 'a' * 64,
+            'registry.fly.io/jqplay-next:@sha256:' + 'a' * 64,
+            'registry.fly.io/jqplay-next:-bad@sha256:' + 'a' * 64,
+        ]:
+            with self.subTest(image=image):
+                sibling = self.prepare_stopped_withdrawal()
+                self.fly.after_deploy = lambda m: m['config'].update(image=image)
+                with self.assertRaisesRegex(RuntimeError, 'image'):
+                    self.release.release(None, withdraw_one=True)
+                self.assertEqual(self.fly.deployed, ['bbb'])
+                self.assertEqual(self.fly.started, [])
+                self.assertEqual(self.fly.machines[0], sibling)
+
+    def test_stopped_recovery_rechecks_sibling_health_before_start(self):
+        sibling = self.prepare_stopped_withdrawal()
+        self.fly.failures['aaa'] = [{'stdout': 'jqplay-ready'}] * 2 + [{'exit_code': 1}] * 100
+        with self.assertRaisesRegex(RuntimeError, 'ready'):
+            self.release.release(None, withdraw_one=True)
+        self.assertEqual(self.fly.deployed, ['bbb'])
+        self.assertEqual(self.fly.started, [])
+        self.assertEqual(self.fly.machines[0], sibling)
+
+    def test_stopped_recovery_refuses_inventory_drift_before_start(self):
+        for listing, target in [(3, 0), (4, 0), (4, 1)]:
+            with self.subTest(listing=listing, target=target):
+                self.prepare_stopped_withdrawal()
+                self.fly.list_changes[listing] = lambda machines: machines[target].update(instance_id='changed')
+                with self.assertRaisesRegex(RuntimeError, 'changed'):
+                    self.release.release(None, withdraw_one=True)
+                self.assertEqual(self.fly.deployed, ['bbb'])
+                self.assertEqual(self.fly.started, [])
+
+    def test_stopped_recovery_requires_stopped_state_in_fresh_inventory(self):
+        self.prepare_stopped_withdrawal()
+        self.fly.list_changes[4] = lambda machines: machines[1].update(state='stopping')
+        with self.assertRaises(RuntimeError):
+            self.release.release(None, withdraw_one=True)
+        self.assertEqual(self.fly.deployed, ['bbb'])
+        self.assertEqual(self.fly.started, [])
+
+    def test_stopped_recovery_start_failure_is_not_retried(self):
+        sibling = self.prepare_stopped_withdrawal()
+        self.fly.start_error = True
+        with self.assertRaisesRegex(RuntimeError, 'Fly machine failed'):
+            self.release.release(None, withdraw_one=True)
+        self.assertEqual(self.fly.deployed, ['bbb'])
+        self.assertEqual(self.fly.started, ['bbb'])
+        self.assertEqual(self.fly.machines[0], sibling)
+
+    def test_stopped_recovery_requires_readiness_after_accepted_start_without_restarting(self):
+        for stays_stopped in [True, False]:
+            with self.subTest(stays_stopped=stays_stopped):
+                sibling = self.prepare_stopped_withdrawal()
+                self.fly.start_stays_stopped = stays_stopped
+                self.fly.failures['bbb'] = [{'exit_code': 1}] * 100
+                with self.assertRaisesRegex(RuntimeError, 'ready'):
+                    self.release.release(None, withdraw_one=True)
+                self.assertEqual(self.fly.deployed, ['bbb'])
+                self.assertEqual(self.fly.started, ['bbb'])
+                self.assertEqual(self.fly.machines[0], sibling)
+
+    def test_withdrawal_does_not_start_stopped_replica_when_already_private(self):
+        self.fly.machines[1]['state'] = 'stopped'
+        with self.assertRaises(RuntimeError):
+            self.release.release(None, withdraw_one=True)
+        self.assertEqual(self.fly.deployed, [])
+        self.assertEqual(self.fly.started, [])
+
+    def test_failed_first_deploy_does_not_start_previously_running_target(self):
+        self.fly.after_deploy = lambda target: target.update(state='stopped')
+        with self.assertRaisesRegex(RuntimeError, 'ready'):
+            self.rollout()
+        self.assertEqual(self.fly.deployed, ['aaa'])
+        self.assertEqual(self.fly.started, [])
 
     def test_current_image_requires_matching_immutable_app_digest(self):
         for machine in self.fly.machines[:2]:

@@ -14,6 +14,9 @@ on:
       - openapi-gen.config.*
       - scripts/fly-start.mjs
       - scripts/smoke-images.py
+      - scripts/resolve-fly-image.py
+      - scripts/test-fly-release.py
+      - scripts/smoke-release-image.py
       - fly.toml
       - .github/workflows/release.yaml
       - .github/workflows/image-smoke.yaml
@@ -26,6 +29,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Sequential builds share Docker's source layers. No secrets, tunnel
-      # connections, registry pushes or deploys are needed by these checks.
+      # connections, remote registry pushes or deploys are needed by these checks.
       - name: Build and smoke-test default, Fly and migration images
         run: python3 scripts/smoke-images.py
+      - name: Verify attested release digest against a disposable local registry
+        run: python3 scripts/smoke-release-image.py

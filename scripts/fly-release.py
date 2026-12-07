@@ -12,7 +12,6 @@ import tomllib
 ROOT = Path(__file__).resolve().parent.parent
 APP = 'jqplay-next'
 READY = 'jqplay-ready'
-# Inline so the first private deploy works with the already-running image.
 # Fixed read-only loopback requests; no token, environment dump or remote script.
 PROBE = """
 try {
@@ -92,39 +91,24 @@ def machine_image(machine):
     return image
 
 
-def current_image(replicas):
-    images = {machine_image(machine) for machine in replicas.values()}
-    if len(images) != 1:
-        raise RuntimeError('Current images differ; inspect the replicas before recovery')
-    return images.pop()
-
-
 def require_private(machine, states=('started',)):
     if (machine['state'] not in states or machine['config'].get('services')
             or machine['config'].get('env', {}).get('TUNNEL_FAILURE_POLICY')):
         raise RuntimeError(f'Machine {machine["id"]} is not running private configuration; rollout stopped')
 
 
-def release(image, withdraw_one=False):
+def release(image):
     load_config()
     expected = inventory()
     public = any(m['config'].get('services') for m in expected.values())
-    if public and not withdraw_one:
-        raise RuntimeError('Public listeners remain; use --withdraw-one and verify each transition first')
-    if withdraw_one and not public:
-        for id, machine in expected.items():
-            require_private(machine)
-            wait_ready(id)
-        unchanged(expected, inventory())
-        print('Both replicas are private and ready; no Machines changed', flush=True)
-        return
-    image = current_image(expected) if withdraw_one else image
+    if public:
+        raise RuntimeError('Public listeners remain; release requires private replicas')
     if not re.fullmatch(r'registry\.fly\.io/jqplay-next@sha256:[a-f0-9]{64}', image):
         raise RuntimeError('Image must be an immutable app registry digest')
     ids = sorted(expected, key=lambda id: expected[id]['region'])
     # Repair a failed first attempt even if only its sibling is healthy.
     available = {id: ready(id) for id in ids}
-    ids.sort(key=lambda id: (available[id], not bool(expected[id]['config'].get('services')) if withdraw_one else False))
+    ids.sort(key=lambda id: available[id])
     for index, id in enumerate(ids):
         sibling = next(other for other in ids if other != id)
         wait_ready(sibling)
@@ -163,21 +147,15 @@ def release(image, withdraw_one=False):
             raise RuntimeError(f'Machine {id} has the wrong image; rollout stopped')
         expected = actual
         print(f'Machine {id} is private, app healthy and tunnel connected', flush=True)
-        if withdraw_one:
-            print('Stopped after one Machine; verify canonical, legacy redirect and private access before repeating', flush=True)
-            return
     print('Both regional replicas are ready', flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument('--image')
-    source.add_argument('--withdraw-one', action='store_true',
-                        help='Reuse the common running digest, update one Machine, then stop for operator checks')
+    parser.add_argument('--image', required=True)
     args = parser.parse_args()
     try:
-        release(args.image, withdraw_one=args.withdraw_one)
+        release(args.image)
     except (RuntimeError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f'{error}\n')
 

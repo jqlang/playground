@@ -2,11 +2,6 @@ name: Release
 on:
   workflow_call:
   workflow_dispatch:
-    inputs:
-      withdraw_one_listener:
-        description: Withdraw one public listener using the common running image; stop for operator checks
-        type: boolean
-        default: false
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -19,7 +14,6 @@ jobs:
       # Build Docker image locally in GitHub Actions (more memory than Fly.io builder)
       # then deploy the pre-built image to Fly.io
       - name: Build Docker image
-        if: ${{ !inputs.withdraw_one_listener }}
         run: |
           docker build --target fly \
             --build-arg NODE_VERSION="$(cat .node-version)" \
@@ -31,7 +25,6 @@ jobs:
           NEXT_PUBLIC_SENTRY_DSN: ${{ secrets.NEXT_PUBLIC_SENTRY_DSN }}
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
       - name: Push image to Fly.io registry
-        if: ${{ !inputs.withdraw_one_listener }}
         run: |
           flyctl auth docker
           docker push registry.fly.io/jqplay-next:${{ github.sha }}
@@ -39,10 +32,9 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
       - name: Resolve pushed image digest
         id: image
-        if: ${{ !inputs.withdraw_one_listener }}
         run: |
           docker image inspect --format '{{json .RepoDigests}}' "registry.fly.io/jqplay-next:$RELEASE_SHA" |
-            python3 -c 'import json, re, sys; images = [i for i in json.load(sys.stdin) if re.fullmatch(r"registry\.fly\.io/jqplay-next@sha256:[a-f0-9]{64}", i)]; assert len(images) == 1, "Expected one pushed app digest"; print("image=" + images[0])' >> "$GITHUB_OUTPUT"
+            python3 scripts/resolve-fly-image.py >> "$GITHUB_OUTPUT"
         env:
           RELEASE_SHA: ${{ github.sha }}
       - name: Verify private release contract
@@ -50,12 +42,7 @@ jobs:
       - name: Deploy to Fly.io
         run: |
           flyctl config validate --strict
-          if [ "$WITHDRAW_ONE_LISTENER" = "true" ]; then
-            python3 scripts/fly-release.py --withdraw-one
-          else
-            python3 scripts/fly-release.py --image "$RELEASE_IMAGE"
-          fi
+          python3 scripts/fly-release.py --image "$RELEASE_IMAGE"
         env:
-          WITHDRAW_ONE_LISTENER: ${{ inputs.withdraw_one_listener || false }}
           RELEASE_IMAGE: ${{ steps.image.outputs.image }}
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

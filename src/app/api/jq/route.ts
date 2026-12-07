@@ -3,6 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { JqRequestSchema, JqError } from '@/schemas/api';
 import { runJqWithTimeout, TimeoutError, PoolOverloadError } from '@/workers/server';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
+import { isIP } from 'node:net';
 
 const TIMEOUT_MS = 5000; // 5 seconds
 
@@ -33,6 +34,18 @@ function textResponse(text: string, status: number, headers?: Record<string, str
 
 function clientKey(request: Request): string {
     const headers = request.headers;
+    // Only enable behind a private origin whose ingress sets CF-Connecting-IP.
+    if (process.env.TRUST_CLOUDFLARE_VISITOR_IP === '1') {
+        const visitor = headers.get('cf-connecting-ip') ?? '';
+        // Scoped IPv6 addresses identify a local interface, not a visitor.
+        const version = visitor.includes('%') ? 0 : isIP(visitor);
+        if (version === 4) return visitor;
+        if (version === 6) {
+            // Canonicalize case, zero padding and compression to one bucket.
+            return new URL(`http://[${visitor}]`).hostname.slice(1, -1);
+        }
+        return 'cloudflare-unknown';
+    }
     // Fly sets fly-client-ip; fall back to the first x-forwarded-for hop.
     return (
         headers.get('fly-client-ip') ||

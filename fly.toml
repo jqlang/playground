@@ -15,6 +15,9 @@ build-target = "fly"
 strategy = "rolling"
 release_command = 'node node_modules/prisma/build/index.js migrate deploy'
 
+[env]
+TRUST_CLOUDFLARE_VISITOR_IP = "1"
+
 # No Fly Proxy service: both existing regional replicas stay running.
 [[restart]]
 policy = "always"

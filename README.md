@@ -66,6 +66,8 @@ These affect only server-side `/api/jq` execution — in-browser query execution
 
 Use the **Release** GitHub Actions workflow for production deployment. Its concurrency group serializes releases. The workflow publishes the image with provenance and resolves its immutable Linux/amd64 runtime digest before updating only the existing `app` Machines in `iad` and `sjc`. It checks the sibling before each update and the updated application's exact image, private configuration, health and connected tunnel before continuing. Fly services and new public IP allocation are disabled; the metrics listener remains on loopback.
 
+The private Fly configuration enables `TRUST_CLOUDFLARE_VISITOR_IP=1` for visitor rate limits and requires all public origin traffic to pass through trusted Cloudflare ingress that sets `CF-Connecting-IP`.
+
 Releases refuse to start while any public listener remains. If readiness or deployment fails, inspect the failed Machine before retrying the workflow; a retry repairs an unhealthy replica before touching its healthy sibling. If that target is stopped or suspended, the retry verifies the deployed private configuration and image, rechecks its healthy sibling, and starts only the target once. Do not run independent `fly deploy` commands concurrently or bypass this workflow's readiness gate. Repeating a failed release reruns the idempotent Prisma migration command.
 
 ## Contributing

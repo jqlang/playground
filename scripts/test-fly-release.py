@@ -1,7 +1,9 @@
 """Offline release contract tests; Fly CLI is the external boundary."""
 import importlib.util
+import io
 from copy import deepcopy
 import json
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
 import sys
@@ -179,6 +181,19 @@ class ReleaseTest(unittest.TestCase):
         self.rollout()
         self.assertEqual(self.fly.deployed, ['bbb', 'aaa'])
 
+    def test_interrupted_release_repairs_failed_target_before_healthy_sibling(self):
+        self.fly.failures['aaa'] = [{'stdout': 'jqplay-ready'}] + [{'exit_code': 1}] * 12
+        with self.assertRaisesRegex(RuntimeError, 'ready'):
+            self.rollout()
+        self.assertEqual(self.fly.deployed, ['aaa'])
+        sibling = deepcopy(self.fly.machines[1])
+        self.fly.failures['aaa'] = [{'exit_code': 1}]
+        self.rollout()
+        self.assertEqual(self.fly.deployed, ['aaa', 'aaa', 'bbb'])
+        self.assertEqual(self.fly.started, [])
+        self.assertEqual(sibling['image_ref']['digest'], 'sha256:' + 'a' * 64)
+        self.assertEqual(self.fly.machines[1]['image_ref']['digest'], 'sha256:' + 'b' * 64)
+
     def test_never_updates_when_both_replicas_are_unhealthy(self):
         for id in ['aaa', 'bbb']:
             self.fly.failures[id] = [{'exit_code': 1}] * 100
@@ -204,6 +219,16 @@ class ReleaseTest(unittest.TestCase):
             self.rollout()
         self.assertEqual(self.fly.deployed, ['aaa'])
 
+    def test_deployed_image_must_still_belong_to_app_registry(self):
+        for replacement in [{'registry': 'evil.example'}, {'repository': 'other'}]:
+            with self.subTest(replacement=replacement):
+                self.fly.__init__()
+                self.fly.after_deploy = lambda target: target['image_ref'].update(replacement)
+                with self.assertRaisesRegex(RuntimeError, 'immutable'):
+                    self.rollout()
+                self.assertEqual(self.fly.deployed, ['aaa'])
+                self.assertEqual(self.fly.started, [])
+
     def test_public_result_halts_before_second_machine(self):
         self.fly.private = False
         with self.assertRaisesRegex(RuntimeError, 'private'):
@@ -224,49 +249,22 @@ class ReleaseTest(unittest.TestCase):
             with self.subTest(count=count):
                 for machine in self.fly.machines[:count]:
                     machine['config']['services'] = [{'ports': [{'port': 443}]}]
-                with self.assertRaisesRegex(RuntimeError, 'withdraw'):
+                with self.assertRaisesRegex(RuntimeError, 'Public listeners'):
                     self.rollout()
                 self.assertEqual(self.fly.deployed, [])
+                self.assertEqual(self.fly.started, [])
 
-    def test_noop_requires_both_private_replicas_ready_without_overlap(self):
-        self.fly.failures['bbb'] = [{'exit_code': 1}] * 100
-        with self.assertRaisesRegex(RuntimeError, 'ready'):
-            self.release.release(None, withdraw_one=True)
-        self.assertEqual(self.fly.deployed, [])
-        self.fly.failures.clear()
-        self.fly.machines[1]['config']['env'] = {'TUNNEL_FAILURE_POLICY': 'public-overlap'}
-        with self.assertRaisesRegex(RuntimeError, 'private'):
-            self.release.release(None, withdraw_one=True)
-        self.assertEqual(self.fly.deployed, [])
+    def test_retired_cli_flag_is_rejected_without_machine_access(self):
+        for args in [['--withdraw-one'],
+                     ['--withdraw-one', '--image', 'registry.fly.io/jqplay-next@sha256:' + 'b' * 64], []]:
+            with self.subTest(args=args), patch.object(sys, 'argv', ['fly-release.py', *args]), patch.object(sys, 'stderr', io.StringIO()):
+                with self.assertRaises(SystemExit) as result:
+                    self.release.main()
+                self.assertEqual(result.exception.code, 2)
+                self.assertEqual(self.fly.events, [])
 
-    def test_withdraws_one_public_listener_per_run_then_is_noop(self):
-        for machine in self.fly.machines[:2]:
-            machine['config']['services'] = [{'ports': [{'port': 443}]}]
-        self.release.release(None, withdraw_one=True)
-        self.assertEqual(self.fly.deployed, ['aaa'])
-        self.assertTrue(self.fly.machines[1]['config']['services'])
-        self.release.release(None, withdraw_one=True)
-        self.assertEqual(self.fly.deployed, ['aaa', 'bbb'])
-        self.release.release(None, withdraw_one=True)
-        self.assertEqual(self.fly.deployed, ['aaa', 'bbb'])
-
-    def test_interrupted_withdrawal_repairs_private_replica_before_healthy_public_peer(self):
-        for machine in self.fly.machines[:2]:
-            machine['config']['services'] = [{'ports': [{'port': 443}]}]
-        self.fly.failures['aaa'] = [{'exit_code': 0, 'stdout': 'jqplay-ready\n'}] + [
-            {'exit_code': 1, 'stdout': ''}] * 12
-        with self.assertRaisesRegex(RuntimeError, 'ready'):
-            self.release.release(None, withdraw_one=True)
-        self.assertEqual(self.fly.deployed, ['aaa'])
-        self.assertFalse(self.fly.machines[0]['config']['services'])
-        self.fly.failures['aaa'] = [{'exit_code': 1, 'stdout': ''}]
-        self.release.release(None, withdraw_one=True)
-        self.assertEqual(self.fly.deployed, ['aaa', 'aaa'])
-        self.assertTrue(self.fly.machines[1]['config']['services'])
-
-    def prepare_stopped_withdrawal(self, state='stopped'):
+    def prepare_stopped_release(self, state='stopped'):
         self.fly.__init__()
-        self.fly.machines[0]['config']['services'] = [{'ports': [{'port': 443}]}]
         self.fly.machines[1]['state'] = state
         return deepcopy(self.fly.machines[0])
 
@@ -282,14 +280,13 @@ class ReleaseTest(unittest.TestCase):
                 self.assertTrue(all(m['image_ref']['digest'] == 'sha256:' + 'b' * 64
                                     for m in self.fly.machines[:2]))
 
-    def test_stopped_withdrawal_retry_recovers_only_target_after_fresh_sibling_gate(self):
+    def test_stopped_retry_recovers_target_after_fresh_sibling_gate_before_next_deploy(self):
         for state in ['stopped', 'suspended']:
             with self.subTest(state=state):
-                sibling = self.prepare_stopped_withdrawal(state)
-                self.release.release(None, withdraw_one=True)
-                self.assertEqual(self.fly.deployed, ['bbb'])
+                self.prepare_stopped_release(state)
+                self.rollout()
+                self.assertEqual(self.fly.deployed, ['bbb', 'aaa'])
                 self.assertEqual(self.fly.started, ['bbb'])
-                self.assertEqual(self.fly.machines[0], sibling)
                 self.assertEqual(self.fly.machines[1]['state'], 'started')
                 self.assertFalse(self.fly.machines[1]['config']['services'])
                 deploy = next(i for i, e in enumerate(self.fly.events) if e[0] == 'deploy')
@@ -301,10 +298,10 @@ class ReleaseTest(unittest.TestCase):
                                     for e in self.fly.events[deploy + 1:start]))
 
     def test_stopped_recovery_never_starts_after_deploy_failure(self):
-        sibling = self.prepare_stopped_withdrawal()
+        sibling = self.prepare_stopped_release()
         self.fly.deploy_error = True
         with self.assertRaises(RuntimeError):
-            self.release.release(None, withdraw_one=True)
+            self.rollout()
         self.assertEqual(self.fly.deployed, ['bbb'])
         self.assertEqual(self.fly.started, [])
         self.assertEqual(self.fly.machines[0], sibling)
@@ -313,52 +310,51 @@ class ReleaseTest(unittest.TestCase):
         changes = [
             lambda m: m['config'].update(services=[{'ports': [{'port': 443}]}]),
             lambda m: m['config'].update(env={'TUNNEL_FAILURE_POLICY': 'public-overlap'}),
-            lambda m: m['config'].update(image='registry.fly.io/jqplay-next@sha256:' + 'b' * 64),
-            lambda m: m['image_ref'].update(digest='sha256:' + 'b' * 64),
+            lambda m: m['config'].update(image='registry.fly.io/jqplay-next@sha256:' + 'a' * 64),
+            lambda m: m['image_ref'].update(digest='sha256:' + 'a' * 64),
         ]
         for change in changes:
             with self.subTest(change=changes.index(change)):
-                sibling = self.prepare_stopped_withdrawal()
+                sibling = self.prepare_stopped_release()
                 self.fly.after_deploy = change
                 with self.assertRaisesRegex(RuntimeError, 'private|image'):
-                    self.release.release(None, withdraw_one=True)
+                    self.rollout()
                 self.assertEqual(self.fly.deployed, ['bbb'])
                 self.assertEqual(self.fly.started, [])
                 self.assertEqual(self.fly.machines[0], sibling)
 
     def test_stopped_recovery_accepts_same_digest_with_resolved_image_tag(self):
-        sibling = self.prepare_stopped_withdrawal()
+        self.prepare_stopped_release()
         self.fly.after_deploy = lambda m: m['config'].update(
-            image='registry.fly.io/jqplay-next:deployment-123@sha256:' + 'a' * 64)
-        self.release.release(None, withdraw_one=True)
-        self.assertEqual(self.fly.deployed, ['bbb'])
+            image='registry.fly.io/jqplay-next:deployment-123@sha256:' + 'b' * 64)
+        self.rollout()
+        self.assertEqual(self.fly.deployed, ['bbb', 'aaa'])
         self.assertEqual(self.fly.started, ['bbb'])
-        self.assertEqual(self.fly.machines[0], sibling)
 
     def test_stopped_recovery_rejects_ambiguous_or_wrong_configured_reference(self):
         for image in [
             'registry.fly.io/jqplay-next:latest',
-            'registry.fly.io/jqplay-next:deployment-123@sha256:' + 'b' * 64,
-            'registry.fly.io/other:deployment-123@sha256:' + 'a' * 64,
-            'evil.example/jqplay-next:deployment-123@sha256:' + 'a' * 64,
-            'registry.fly.io/jqplay-next:bad@tag@sha256:' + 'a' * 64,
-            'registry.fly.io/jqplay-next:@sha256:' + 'a' * 64,
-            'registry.fly.io/jqplay-next:-bad@sha256:' + 'a' * 64,
+            'registry.fly.io/jqplay-next:deployment-123@sha256:' + 'a' * 64,
+            'registry.fly.io/other:deployment-123@sha256:' + 'b' * 64,
+            'evil.example/jqplay-next:deployment-123@sha256:' + 'b' * 64,
+            'registry.fly.io/jqplay-next:bad@tag@sha256:' + 'b' * 64,
+            'registry.fly.io/jqplay-next:@sha256:' + 'b' * 64,
+            'registry.fly.io/jqplay-next:-bad@sha256:' + 'b' * 64,
         ]:
             with self.subTest(image=image):
-                sibling = self.prepare_stopped_withdrawal()
+                sibling = self.prepare_stopped_release()
                 self.fly.after_deploy = lambda m: m['config'].update(image=image)
                 with self.assertRaisesRegex(RuntimeError, 'image'):
-                    self.release.release(None, withdraw_one=True)
+                    self.rollout()
                 self.assertEqual(self.fly.deployed, ['bbb'])
                 self.assertEqual(self.fly.started, [])
                 self.assertEqual(self.fly.machines[0], sibling)
 
     def test_stopped_recovery_rechecks_sibling_health_before_start(self):
-        sibling = self.prepare_stopped_withdrawal()
+        sibling = self.prepare_stopped_release()
         self.fly.failures['aaa'] = [{'stdout': 'jqplay-ready'}] * 2 + [{'exit_code': 1}] * 100
         with self.assertRaisesRegex(RuntimeError, 'ready'):
-            self.release.release(None, withdraw_one=True)
+            self.rollout()
         self.assertEqual(self.fly.deployed, ['bbb'])
         self.assertEqual(self.fly.started, [])
         self.assertEqual(self.fly.machines[0], sibling)
@@ -366,26 +362,26 @@ class ReleaseTest(unittest.TestCase):
     def test_stopped_recovery_refuses_inventory_drift_before_start(self):
         for listing, target in [(3, 0), (4, 0), (4, 1)]:
             with self.subTest(listing=listing, target=target):
-                self.prepare_stopped_withdrawal()
+                self.prepare_stopped_release()
                 self.fly.list_changes[listing] = lambda machines: machines[target].update(instance_id='changed')
                 with self.assertRaisesRegex(RuntimeError, 'changed'):
-                    self.release.release(None, withdraw_one=True)
+                    self.rollout()
                 self.assertEqual(self.fly.deployed, ['bbb'])
                 self.assertEqual(self.fly.started, [])
 
     def test_stopped_recovery_requires_stopped_state_in_fresh_inventory(self):
-        self.prepare_stopped_withdrawal()
+        self.prepare_stopped_release()
         self.fly.list_changes[4] = lambda machines: machines[1].update(state='stopping')
         with self.assertRaises(RuntimeError):
-            self.release.release(None, withdraw_one=True)
+            self.rollout()
         self.assertEqual(self.fly.deployed, ['bbb'])
         self.assertEqual(self.fly.started, [])
 
     def test_stopped_recovery_start_failure_is_not_retried(self):
-        sibling = self.prepare_stopped_withdrawal()
+        sibling = self.prepare_stopped_release()
         self.fly.start_error = True
         with self.assertRaisesRegex(RuntimeError, 'Fly machine failed'):
-            self.release.release(None, withdraw_one=True)
+            self.rollout()
         self.assertEqual(self.fly.deployed, ['bbb'])
         self.assertEqual(self.fly.started, ['bbb'])
         self.assertEqual(self.fly.machines[0], sibling)
@@ -393,21 +389,14 @@ class ReleaseTest(unittest.TestCase):
     def test_stopped_recovery_requires_readiness_after_accepted_start_without_restarting(self):
         for stays_stopped in [True, False]:
             with self.subTest(stays_stopped=stays_stopped):
-                sibling = self.prepare_stopped_withdrawal()
+                sibling = self.prepare_stopped_release()
                 self.fly.start_stays_stopped = stays_stopped
                 self.fly.failures['bbb'] = [{'exit_code': 1}] * 100
                 with self.assertRaisesRegex(RuntimeError, 'ready'):
-                    self.release.release(None, withdraw_one=True)
+                    self.rollout()
                 self.assertEqual(self.fly.deployed, ['bbb'])
                 self.assertEqual(self.fly.started, ['bbb'])
                 self.assertEqual(self.fly.machines[0], sibling)
-
-    def test_withdrawal_does_not_start_stopped_replica_when_already_private(self):
-        self.fly.machines[1]['state'] = 'stopped'
-        with self.assertRaises(RuntimeError):
-            self.release.release(None, withdraw_one=True)
-        self.assertEqual(self.fly.deployed, [])
-        self.assertEqual(self.fly.started, [])
 
     def test_failed_first_deploy_does_not_start_previously_running_target(self):
         self.fly.after_deploy = lambda target: target.update(state='stopped')
@@ -416,22 +405,179 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.fly.deployed, ['aaa'])
         self.assertEqual(self.fly.started, [])
 
-    def test_current_image_requires_matching_immutable_app_digest(self):
-        for machine in self.fly.machines[:2]:
-            machine['config']['services'] = [{'ports': [{'port': 443}]}]
-        self.release.release(None, withdraw_one=True)
-        for command in self.fly.events:
-            if command[0] == 'deploy':
-                self.assertEqual(command[command.index('--image') + 1], 'registry.fly.io/jqplay-next@sha256:' + 'a' * 64)
-        self.fly.events.clear()
-        for image in ['evil.example/image@sha256:' + 'a' * 64, 'registry.fly.io/jqplay-next:latest',
-                      'registry.fly.io/jqplay-next@sha256:' + 'c' * 64]:
-            registry, rest = image.split('/', 1)
-            repository, _, digest = rest.partition('@')
-            self.fly.machines[1]['image_ref'] = {'registry': registry, 'repository': repository, 'digest': digest}
-            with self.assertRaises(RuntimeError):
-                self.release.release(None, withdraw_one=True)
-            self.assertEqual(self.fly.deployed, [])
+    def test_requested_image_requires_immutable_app_digest(self):
+        for image in ['evil.example/image@sha256:' + 'a' * 64,
+                      'registry.fly.io/other@sha256:' + 'a' * 64,
+                      'registry.fly.io/jqplay-next:latest',
+                      'registry.fly.io/jqplay-next@sha256:' + 'a' * 63,
+                      'registry.fly.io/jqplay-next@sha256:' + 'A' * 64]:
+            with self.subTest(image=image):
+                with self.assertRaisesRegex(RuntimeError, 'immutable'):
+                    self.release.release(image)
+                self.assertEqual(self.fly.deployed, [])
+                self.assertEqual(self.fly.started, [])
+
+
+def resolver_command():
+    """Read the actual workflow shell entry point, including its output wiring."""
+    workflow = (ROOT / '.github/workflows/release.yaml').read_text()
+    command = re.search(r'      - name: Resolve pushed image digest\n.*?        run: \|\n((?:          [^\n]*\n)+)',
+                        workflow, re.DOTALL).group(1)
+    command = '\n'.join(line[10:] for line in command.splitlines())
+    return command
+
+
+class ResolveImageTest(unittest.TestCase):
+    """Execute the workflow's resolver with only Docker's registry boundary faked."""
+    INDEX = 'sha256:efec5319d8f197d3f3b68934eb6882441208972c8a7d1ffe7950de9b9230cf2f'
+    RUNTIME = 'sha256:bd8e72205d23b2fcfaae1eff51e4d9270d64dd909b36055943d3bfbbdef2678c'
+    REPO = 'registry.fly.io/jqplay-next'
+    OCI_INDEX = 'application/vnd.oci.image.index.v1+json'
+    OCI_MANIFEST = 'application/vnd.oci.image.manifest.v1+json'
+    DOCKER_INDEX = 'application/vnd.docker.distribution.manifest.list.v2+json'
+    DOCKER_MANIFEST = 'application/vnd.docker.distribution.manifest.v2+json'
+
+    def setUp(self):
+        self.index = {'schemaVersion': 2, 'mediaType': self.OCI_INDEX, 'manifests': [
+            {'mediaType': self.OCI_MANIFEST, 'digest': self.RUNTIME, 'size': 2194,
+             'platform': {'architecture': 'amd64', 'os': 'linux'}},
+            {'mediaType': self.OCI_MANIFEST, 'digest': 'sha256:' + 'c' * 64, 'size': 566,
+             'annotations': {'vnd.docker.reference.digest': self.RUNTIME,
+                             'vnd.docker.reference.type': 'attestation-manifest'},
+             'platform': {'architecture': 'unknown', 'os': 'unknown'}},
+        ]}
+        self.manifest = {'schemaVersion': 2, 'mediaType': self.OCI_MANIFEST,
+                         'config': {'mediaType': 'application/vnd.oci.image.config.v1+json',
+                                    'digest': 'sha256:' + 'd' * 64, 'size': 1200},
+                         'layers': [{'mediaType': 'application/vnd.oci.image.layer.v1.tar+gzip',
+                                     'digest': 'sha256:' + 'e' * 64, 'size': 1000}]}
+        self.config = {'architecture': 'amd64', 'os': 'linux', 'config': {},
+                       'rootfs': {'type': 'layers', 'diff_ids': ['sha256:' + 'f' * 64]}}
+
+    def resolve(self, refs=None, single=False, registry_error=False):
+        import os
+        import tempfile
+        command = resolver_command()
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            fixtures = {
+                'refs': refs if refs is not None else [self.REPO + '@' + self.INDEX],
+                'raw': {self.REPO + '@' + self.INDEX: self.manifest if single else self.index,
+                        self.REPO + '@' + self.RUNTIME: self.manifest},
+                'config': self.config, 'registry_error': registry_error,
+            }
+            (directory / 'fixtures.json').write_text(json.dumps(fixtures))
+            docker = directory / 'docker'
+            docker.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ['FIXTURE_DIRECTORY'])
+fixtures = json.loads((root / 'fixtures.json').read_text())
+args = sys.argv[1:]
+with (root / 'calls.jsonl').open('a') as calls:
+    calls.write(json.dumps(args) + '\\n')
+if args == ['image', 'inspect', '--format', '{{json .RepoDigests}}', 'registry.fly.io/jqplay-next:fixture-sha']:
+    print(json.dumps(fixtures['refs']))
+elif args[:3] == ['buildx', 'imagetools', 'inspect']:
+    if fixtures['registry_error']:
+        sys.exit(1)
+    if args[3:4] == ['--raw'] and len(args) == 5:
+        print(json.dumps(fixtures['raw'][args[4]]))
+    elif args[3:5] == ['--format', '{{json .Image}}'] and len(args) == 6:
+        assert args[5] in fixtures['raw'], args
+        print(json.dumps(fixtures['config']))
+    else:
+        raise AssertionError(args)
+else:
+    raise AssertionError(args)
+''')
+            docker.chmod(0o755)
+            output = directory / 'output'
+            result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', command], cwd=ROOT,
+                                    env={**os.environ, 'PATH': str(directory) + os.pathsep + os.environ['PATH'],
+                                         'FIXTURE_DIRECTORY': str(directory), 'RELEASE_SHA': 'fixture-sha',
+                                         'GITHUB_OUTPUT': str(output)}, text=True, capture_output=True, timeout=15)
+            calls = [json.loads(line) for line in (directory / 'calls.jsonl').read_text().splitlines()]
+            return result, output.read_text() if output.exists() else '', calls
+
+    def test_attested_index_resolves_runtime_from_immutable_registry_reference(self):
+        result, output, calls = self.resolve()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, 'image=' + self.REPO + '@' + self.RUNTIME + '\n')
+        self.assertEqual(calls[1:], [
+            ['buildx', 'imagetools', 'inspect', '--raw', self.REPO + '@' + self.INDEX],
+            ['buildx', 'imagetools', 'inspect', '--raw', self.REPO + '@' + self.RUNTIME],
+            ['buildx', 'imagetools', 'inspect', '--format', '{{json .Image}}', self.REPO + '@' + self.RUNTIME],
+        ])
+
+    def test_docker_manifest_list_selects_runtime(self):
+        self.index['mediaType'] = self.DOCKER_INDEX
+        self.index['manifests'][0]['mediaType'] = self.DOCKER_MANIFEST
+        self.manifest['mediaType'] = self.DOCKER_MANIFEST
+        self.manifest['config']['mediaType'] = 'application/vnd.docker.container.image.v1+json'
+        result, output, _ = self.resolve()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, 'image=' + self.REPO + '@' + self.RUNTIME + '\n')
+
+    def test_single_oci_and_docker_manifest_keep_pushed_digest(self):
+        for media_type in [self.OCI_MANIFEST, self.DOCKER_MANIFEST]:
+            with self.subTest(media_type=media_type):
+                self.manifest['mediaType'] = media_type
+                result, output, _ = self.resolve(single=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, 'image=' + self.REPO + '@' + self.INDEX + '\n')
+
+    def test_missing_ambiguous_wrong_platform_and_attestation_candidates_fail_closed(self):
+        runtime, attestation = deepcopy(self.index['manifests'])
+        for descriptors in [[], [attestation], [runtime, runtime],
+                            [{**runtime, 'platform': {'os': 'linux', 'architecture': 'arm64'}}],
+                            [{**runtime, 'platform': {'os': 'windows', 'architecture': 'amd64'}}],
+                            [{**runtime, 'platform': {'os': 'linux', 'architecture': 'amd64', 'variant': 'v3'}}],
+                            [{**attestation, 'platform': runtime['platform']}],
+                            [{**runtime, 'digest': 'sha256:invalid'}],
+                            [{**runtime, 'mediaType': self.OCI_INDEX}]]:
+            with self.subTest(descriptors=descriptors):
+                self.index['manifests'] = descriptors
+                result, output, _ = self.resolve()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, '')
+
+    def test_invalid_or_ambiguous_pushed_references_fail_before_registry_access(self):
+        for refs in [[], {}, [1], [self.REPO + '@' + self.INDEX] * 2,
+                     ['evil.example/app@' + self.INDEX], [self.REPO + ':latest'],
+                     [self.REPO + '@sha256:' + 'A' * 64],
+                     [self.REPO + '@' + self.INDEX, 'evil.example/app@' + self.INDEX]]:
+            with self.subTest(refs=refs):
+                result, output, calls = self.resolve(refs=refs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, '')
+                self.assertEqual(len(calls), 1)
+
+    def test_wrong_runtime_config_platform_fails_for_index_and_single_manifest(self):
+        for single in [False, True]:
+            for config in [{'os': 'linux', 'architecture': 'arm64'},
+                           {'os': 'windows', 'architecture': 'amd64'},
+                           {'os': 'unknown', 'architecture': 'unknown'}, {}]:
+                with self.subTest(single=single, config=config):
+                    self.config = config
+                    result, output, _ = self.resolve(single=single)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(output, '')
+
+    def test_registry_failure_and_non_runnable_child_fail_closed(self):
+        result, output, _ = self.resolve(registry_error=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(output, '')
+        original = deepcopy(self.manifest)
+        for mutation in [{'schemaVersion': 1}, {'mediaType': self.OCI_INDEX},
+                         {'config': {'mediaType': 'application/vnd.in-toto+json'}},
+                         {'config': {**original['config'], 'digest': 'not-a-digest'}},
+                         {'layers': None}]:
+            with self.subTest(mutation=mutation):
+                self.manifest = {**original, **mutation}
+                result, output, _ = self.resolve()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, '')
 
 
 class ProbeTest(unittest.TestCase):

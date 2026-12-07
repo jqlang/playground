@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 
 // Only imported tests replace dependencies/timings. The image CMD uses the fixed
 // local listener, executable and timings below; app environment cannot redirect
-// them. Fly selects public-overlap only while its public HTTP service is active.
+// them. Connector retry exhaustion always restarts the private replica.
 export async function runFly({
     env = process.env,
     spawnProcess = spawn,
@@ -26,11 +26,12 @@ export async function runFly({
         restart: 1_000,
         restartMax: 8_000,
         restartLimit: 5,
-        cooldown: 60_000,
         stable: 60_000,
         ...timings,
     };
-    const { TUNNEL_TOKEN: token, TUNNEL_FAILURE_POLICY: failurePolicy, ...appEnv } = env;
+    const { TUNNEL_TOKEN: token, ...appEnv } = env;
+    // Do not pass the retired supervisor setting to the app.
+    delete appEnv.TUNNEL_FAILURE_POLICY;
     if (!token || /\s/.test(token)) {
         log('[supervisor] A nonempty TUNNEL_TOKEN without whitespace is required');
         return 1;
@@ -137,17 +138,11 @@ export async function runFly({
             if (connector?.exited) {
                 if (Date.now() - connector.started >= timing.stable) attempts = 0;
                 if (attempts >= timing.restartLimit) {
-                    if (failurePolicy !== 'public-overlap') {
-                        stop(1, 'Connector repeatedly exited; restarting replica');
-                        break;
-                    }
-                    log('[supervisor] Connector repeatedly exited; keeping public app serving during cooldown');
-                    retryAt = Date.now() + timing.cooldown;
-                    attempts = 0;
-                } else {
-                    log('[supervisor] Connector exited; keeping app serving during retry');
-                    retryAt = Date.now() + Math.min(timing.restart * 2 ** Math.max(0, attempts - 1), timing.restartMax);
+                    stop(1, 'Connector repeatedly exited; restarting replica');
+                    break;
                 }
+                log('[supervisor] Connector exited; keeping app serving during retry');
+                retryAt = Date.now() + Math.min(timing.restart * 2 ** Math.max(0, attempts - 1), timing.restartMax);
                 connector = undefined;
             }
             if (available && !connector && Date.now() >= retryAt) {
@@ -158,7 +153,7 @@ export async function runFly({
                 attempts++;
             }
             // cloudflared owns reconnection while its process is alive. A temporary
-            // loss of edge connections must not interrupt the public Fly app.
+            // loss of edge connections must not interrupt the app.
             // Retry deadlines leave health polling and signal handling active.
             const retryWait = !connector && retryAt > Date.now() ? retryAt - Date.now() : timing.interval;
             await wait(Math.min(timing.interval, retryWait));

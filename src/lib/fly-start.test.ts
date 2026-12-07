@@ -80,23 +80,6 @@ async function setup(overrides: Partial<Options> = {}) {
     return { children, records, output, signals, done, matching, child, send, ready, port };
 }
 
-async function setupOverlap() {
-    return setup({
-        env: { TUNNEL_TOKEN: token, TUNNEL_FAILURE_POLICY: 'public-overlap' },
-        timings: { restartLimit: 5, cooldown: 700, stable: 10_000 },
-    });
-}
-
-async function exhaustConnectorBurst(run: Awaited<ReturnType<typeof setup>>, previousStarts = 0) {
-    for (let count = 1; count <= 5; count++) {
-        await until(() => run.matching('connector', 'started').length === previousStarts + count);
-        await run.send('connector', 'exit');
-    }
-    await until(() => run.matching('connector', 'exit').length === previousStarts + 5);
-    const probes = run.matching('app', 'health-probe').length;
-    await until(() => run.matching('app', 'health-probe').length >= probes + 2);
-}
-
 afterEach(async () => {
     for (const cleanup of cleanups.splice(0)) await cleanup();
 });
@@ -118,10 +101,11 @@ describe('Fly process supervisor', () => {
     });
 
     it('isolates child credentials and redacts a token split across connector output chunks', async () => {
-        const run = await setup();
+        const run = await setup({ env: { TUNNEL_TOKEN: token, TUNNEL_FAILURE_POLICY: 'public-overlap', DATABASE_URL: database, NODE_OPTIONS: '--no-warnings' } });
         await run.ready();
         expect(run.matching('app', 'started')[0].env).toMatchObject({ DATABASE_URL: database });
         expect(run.matching('app', 'started')[0].env).not.toHaveProperty('TUNNEL_TOKEN');
+        expect(run.matching('app', 'started')[0].env).not.toHaveProperty('TUNNEL_FAILURE_POLICY');
         expect(run.matching('connector', 'started')[0].env).toMatchObject({ TUNNEL_TOKEN: token });
         expect(run.matching('connector', 'started')[0].env).not.toHaveProperty('DATABASE_URL');
         expect(run.matching('connector', 'started')[0].env).not.toHaveProperty('NODE_OPTIONS');
@@ -133,8 +117,8 @@ describe('Fly process supervisor', () => {
         expect(run.output.join('')).not.toContain(database);
     });
 
-    it('rejects a missing token before spawning either child', async () => {
-        const run = await setup({ env: { DATABASE_URL: database } });
+    it.each([undefined, 'public-overlap'])('rejects a missing token before spawning either child with policy %s', async (policy) => {
+        const run = await setup({ env: { DATABASE_URL: database, TUNNEL_FAILURE_POLICY: policy } });
         expect(await run.done).toBe(1);
         expect(run.children).toHaveLength(0);
         expect(run.output.join('')).toContain('TUNNEL_TOKEN');
@@ -162,7 +146,7 @@ describe('Fly process supervisor', () => {
         expect(run.records.findIndex((record) => record.role === 'connector' && record.event === 'sigterm')).toBeLessThan(run.records.findIndex((record) => record.role === 'app' && record.event === 'sigterm'));
     });
 
-    it('restarts a lost connector while the existing public app keeps serving', async () => {
+    it('restarts a lost connector while the existing app keeps serving', async () => {
         const run = await setup();
         await run.ready();
         await run.send('connector', 'exit');
@@ -184,52 +168,40 @@ describe('Fly process supervisor', () => {
         expect(run.matching('app', 'exit')).toHaveLength(1);
     });
 
-    it('keeps public overlap serving and retries after each bounded connector burst and cooldown', async () => {
-        const run = await setupOverlap();
+    it('restarts after sustained connector failure even with a stale public-overlap policy', async () => {
+        const run = await setup({
+            env: { TUNNEL_TOKEN: token, TUNNEL_FAILURE_POLICY: 'public-overlap' },
+        });
         await run.ready();
-        for (const previousStarts of [0, 5]) {
-            await exhaustConnectorBurst(run, previousStarts);
-            const cooling = Date.now();
-            const probes = run.matching('app', 'health-probe').length;
-            await pause(300);
-            expect(run.matching('connector', 'started')).toHaveLength(previousStarts + 5);
-            expect(run.matching('app', 'health-probe').length).toBeGreaterThan(probes + 2);
-            expect(run.matching('app', 'sigterm')).toHaveLength(0);
-            expect(await (await fetch(`http://[::1]:${run.port}/`)).text()).toBe('app is serving');
-            await until(() => run.matching('connector', 'started').length === previousStarts + 6, 1000);
-            expect(Date.now() - cooling).toBeLessThan(1000);
+        for (let count = 1; count <= 3; count++) {
+            await until(() => run.matching('connector', 'started').length === count);
+            await run.send('connector', 'exit');
         }
-        expect(run.matching('app', 'started')).toHaveLength(1);
-        run.signals.emit('SIGTERM');
-        expect(await run.done).toBe(0);
-    });
-
-    it('stops an unhealthy app during public-overlap cooldown without waiting for another connector', async () => {
-        const run = await setupOverlap();
-        await run.ready();
-        await exhaustConnectorBurst(run);
-        const start = Date.now();
-        await run.send('app', 'hang-health');
         expect(await Promise.race([run.done, pause(500).then(() => 'timeout')])).toBe(1);
-        expect(Date.now() - start).toBeLessThan(500);
-        expect(run.matching('connector', 'started')).toHaveLength(5);
-        expect(run.matching('app', 'sigterm')).toHaveLength(1);
+        expect(run.matching('connector', 'started')).toHaveLength(3);
+        expect(run.matching('app', 'exit')).toHaveLength(1);
     });
 
-    it.each(['SIGTERM', 'SIGINT'])('interrupts public-overlap cooldown promptly on %s', async (signal) => {
-        const run = await setupOverlap();
+    it.each(['SIGTERM', 'SIGINT'])('interrupts connector retry backoff promptly on %s', async (signal) => {
+        const run = await setup({ timings: { restart: 1000, restartMax: 1000 } });
         await run.ready();
-        await exhaustConnectorBurst(run);
+        await run.send('connector', 'exit');
+        await until(() => run.output.some((line) => line.includes('during retry')));
         run.signals.emit(signal);
         expect(await Promise.race([run.done, pause(300).then(() => 'timeout')])).toBe(0);
         expect(run.matching('app', 'sigterm')).toHaveLength(1);
-        expect(run.matching('connector', 'started')).toHaveLength(5);
+        expect(run.matching('connector', 'started')).toHaveLength(1);
     });
 
-    it('still rejects a missing token before startup during public overlap', async () => {
-        const run = await setup({ env: { TUNNEL_FAILURE_POLICY: 'public-overlap' } });
-        expect(await run.done).toBe(1);
-        expect(run.children).toHaveLength(0);
+    it('stops an unhealthy app during connector retry backoff', async () => {
+        const run = await setup({ timings: { restart: 1000, restartMax: 1000 } });
+        await run.ready();
+        await run.send('connector', 'exit');
+        await until(() => run.output.some((line) => line.includes('during retry')));
+        await run.send('app', 'hang-health');
+        expect(await Promise.race([run.done, pause(500).then(() => 'timeout')])).toBe(1);
+        expect(run.matching('app', 'sigterm')).toHaveLength(1);
+        expect(run.matching('connector', 'started')).toHaveLength(1);
     });
 
     it('withdraws the connector when the app exits unexpectedly', async () => {

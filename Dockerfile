@@ -2,8 +2,6 @@
 
 # NODE_VERSION is read from .node-version and passed via --build-arg
 ARG NODE_VERSION=26
-# One-time migration override; normal builds use the source-built runtime.
-ARG FLY_RUNTIME_IMAGE=runtime
 
 FROM node:${NODE_VERSION}-slim AS base
 
@@ -83,9 +81,9 @@ CMD [ "node", "server.js" ]
 # Official multi-platform image supplies the binary for the target architecture.
 FROM cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254 AS cloudflared
 
-FROM ${FLY_RUNTIME_IMAGE} AS fly
+FROM runtime AS fly
 COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared
-# The existing runtime may not include a system CA bundle.
+# The slim runtime needs a system CA bundle for tunnel TLS.
 COPY --from=cloudflared /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY scripts/fly-start.mjs /app/scripts/fly-start.mjs
 CMD [ "node", "scripts/fly-start.mjs" ]
